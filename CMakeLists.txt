@@ -403,6 +403,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/qsa_select.cu
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/iq_kernels.cu
+                          src/kernels/cuda/native_nvfp4_tc.cu
+                          src/kernels/cuda/native_nvfp4_tc_group.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
@@ -1739,6 +1741,12 @@ if(STRATA_NATIVE_EXPERTS)
       target_compile_options(mmq_nvfp4_parity PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-mf16c>)
     endif()
     # the routed-expert products (MMQ) timed at the prompt path's shapes (16 experts a launch)
+    # --tc: the same real rows through the tensor-core group path instead of MMQ
+    add_executable(mmq_nvfp4_tc_parity src/prefill/mmq_nvfp4_tc_parity.cpp)
+    target_link_libraries(mmq_nvfp4_tc_parity PRIVATE strata_mmq strata_kernels ggml-base CUDA::cudart)
+    if(NOT MSVC)
+      target_compile_options(mmq_nvfp4_tc_parity PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-mf16c>)
+    endif()
     add_executable(mmq_expert_bench src/prefill/mmq_expert_bench.cpp)
     target_link_libraries(mmq_expert_bench PRIVATE strata_mmq ggml-base CUDA::cudart)
   elseif(STRATA_PREFILL_MMQ)
@@ -1823,8 +1831,22 @@ if(STRATA_NATIVE_EXPERTS)
   add_test(NAME nvfp4_cpu_parity COMMAND nvfp4_avx512_parity)   # random blocks; the AVX2 rows bit-equal to ggml's
   set_tests_properties(nvfp4_cpu_parity PROPERTIES TIMEOUT 120)
   if(STRATA_ENABLE_CUDA)   # the NVFP4 decode kernels vs ggml's reference
+    add_executable(dbl src/kernels/dbl.cu)
+    target_link_libraries(dbl PRIVATE strata_kernels ggml-base CUDA::cudart)
+    add_executable(dq2 src/kernels/dq2.cu)
+    target_link_libraries(dq2 PRIVATE CUDA::cudart)
+    add_executable(dq src/kernels/dq.cu)
+    target_link_libraries(dq PRIVATE strata_kernels ggml-base CUDA::cudart)
+    add_executable(nvfp4_mpt_probe src/kernels/nvfp4_mpt_probe.cpp)
+    target_link_libraries(nvfp4_mpt_probe PRIVATE strata_kernels ggml-base CUDA::cudart)
     add_executable(nvfp4_expert_gpu_parity src/kernels/nvfp4_expert_gpu_parity.cpp)
-    target_link_libraries(nvfp4_expert_gpu_parity PRIVATE strata_kernels ggml-base CUDA::cudart)
+    target_link_libraries(nvfp4_expert_gpu_parity PRIVATE strata_kernels ggml-base CUDA::cudart Threads::Threads)
+    add_executable(nvfp4_layout_bench src/kernels/cuda/nvfp4_layout_bench.cu)
+    target_link_libraries(nvfp4_layout_bench PRIVATE CUDA::cudart)
+    add_executable(nvfp4_rowscale_audit src/kernels/nvfp4_rowscale_audit.cpp)
+    target_link_libraries(nvfp4_rowscale_audit PRIVATE strata_kernels ggml-base CUDA::cudart Threads::Threads)
+    add_executable(nvfp4_mpt_dram src/kernels/nvfp4_mpt_dram.cpp)
+    target_link_libraries(nvfp4_mpt_dram PRIVATE strata_kernels ggml-base CUDA::cudart)
     # the decode experts' weight bandwidth on random blobs of a format pair, and an output hash (bit-for-bit checks)
     add_executable(nvfp4_decode_bench src/kernels/nvfp4_decode_bench.cpp)
     target_link_libraries(nvfp4_decode_bench PRIVATE strata_kernels CUDA::cudart)

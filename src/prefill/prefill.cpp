@@ -4317,6 +4317,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                     ns ? m.grp_gu + (size_t) ns * mmq_gub : nullptr,
                                                     ns ? m.grp_d + (size_t) ns * mmq_db : nullptr, MMQ_TAIL, m.cs);
                                 }
+                                // The same counter as the tensor-core path: every path reports the expert
+                                // weight bytes it gathered, so a phase timing divided by them is a GB/s.
+                                stats_.tc_entries += ngx;
+                                stats_.tc_bytes += (double) ngx * (double) (mmq_gub + mmq_db);
+                                stats_.tc_gu_bytes = mmq_gub; stats_.tc_d_bytes = mmq_db;
                                 mmq::Product gu;
                                 gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = 1280; gu.w_cols = N; gu.expert_bytes = mmq_gub;
                                 gu.n = ngx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + j0; gu.ids = m.ids_identity;
@@ -4737,6 +4742,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         std::fprintf(stderr, "strata prefill timing: %lld tokens, GPU timeline %.0f ms, wall %.0f ms, host staging %.0f ms:%s\n",
                      (long long) n, total, ms_since(t_start), stats_.ms_experts_host, line.c_str());
+        std::fprintf(stderr, "strata prefill timing: expert uses %lld (resident %lld, direct %lld, streamed %lld, "
+                             "cpu %lld), %.1f MiB of expert weights read (%.2f MiB per expert-use)\n",
+                     (long long) stats_.tc_entries, (long long) stats_.experts_resident,
+                     (long long) stats_.experts_direct, (long long) stats_.experts_streamed,
+                     (long long) stats_.experts_cpu, stats_.tc_bytes / 1048576.0,
+                     stats_.tc_entries ? stats_.tc_bytes / (double) stats_.tc_entries / 1048576.0 : 0.0);
+        if (stats_.tc_entries > 0) {
+            // The gate/up and down shares are the PACK's own matrix sizes, taken from the last layer's layout
+            // rather than assumed: the first version printed a hardcoded 1.7578125 MiB per matrix and reported
+            // 38 010 MiB of gate/up against 28 508 MiB of total weights - a contradiction on its face.
+            const double gu_b = (double) stats_.tc_gu_bytes, d_b = (double) stats_.tc_d_bytes;
+            std::fprintf(stderr, "strata prefill timing: expert entries %lld, %.1f MiB of expert weights "
+                                 "(gate/up %.1f MiB from %lld B/entry, down %.1f MiB from %lld B/entry)\n",
+                         (long long) stats_.tc_entries, stats_.tc_bytes / 1048576.0,
+                         (double) stats_.tc_entries * gu_b / 1048576.0, (long long) stats_.tc_gu_bytes,
+                         (double) stats_.tc_entries * d_b / 1048576.0, (long long) stats_.tc_d_bytes);
+        }
         std::fprintf(stderr, "strata prefill timing: host: chunk setup (PLE rows, the expert stream plan) %.0f ms, "
                              "waiting for each chunk %.0f ms, after each chunk (the draft layer, progress) %.0f ms, "
                              "PLE %.0f ms\n", host_setup_ms, host_sync_ms, host_chunk_ms, stats_.ms_ple);

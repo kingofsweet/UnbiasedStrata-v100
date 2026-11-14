@@ -233,6 +233,12 @@ public:
         return slot_room(s) >= blob + need ? base_ + slot_offset(s) + blob : nullptr;
     }
 
+    /// STRATA_NVFP4_TC: every blob this cache receives is permuted into the qpn2 fragment order right
+    /// after its host-to-device copy, in place, through one scratch buffer per device.  Call before the
+    /// first fill.  Off by default: the dp4a Split<40> path reads block_nvfp4 order.
+    void enable_nvfp4_tc(int64_t n_embd, int64_t n_ff) { tc_n_embd_ = n_embd; tc_n_ff_ = n_ff; }
+    bool nvfp4_tc_on() const { return tc_n_embd_ > 0 && tc_n_ff_ > 0; }
+
 private:
 #if defined(STRATA_USE_HIP)
     bool ensure_blocking_staging(std::size_t bytes, std::string& err);
@@ -266,6 +272,14 @@ private:
     std::vector<int32_t> layer_next_;   ///< [n_layers] -> that layer's next free slot
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
     int64_t admitted_ = 0;
+    /// STRATA_NVFP4_TC: 0 in both unless enabled.  The scratch is one blob per device, taken lazily
+    /// on the device the fill runs on and released by close().
+    int64_t tc_n_embd_ = 0;
+    int64_t tc_n_ff_ = 0;
+    std::vector<void*> tc_scratch_;         /// [device] -> one blob worth of staging
+    std::vector<int64_t> tc_scratch_bytes_;
+    void* tc_scratch_for(int dev, int64_t bytes);
+    void tc_prepack_slot(uint8_t* dst, void* stream);  ///< STRATA_NVFP4_TC: permute a freshly filled slot in place
 };
 
 }  // namespace strata::core

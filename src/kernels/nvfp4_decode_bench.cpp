@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
     constexpr int64_t N = 2560, FF = 640;
     if (!k::native_expert_supported(gu, dt, N, FF)) { std::fprintf(stderr, "types %d/%d not supported\n", gu, dt); return 2; }
     const k::NativeExpertLayout L = k::native_expert_layout(gu, dt, N, FF);
-    const int E = G * TPG, T = 8;                      // entries; tokens of the window (activations)
+    const int E = G * TPG, T = E;   // one activation row per entry: decode has at most one entry per token
     std::mt19937 rng(20261012);
     std::vector<uint8_t> blobs((size_t) G * L.bytes);
     for (auto& b : blobs) b = (uint8_t) (rng() & 0xFF);
@@ -104,7 +104,9 @@ int main(int argc, char** argv) {
     ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
     ck(cudaMalloc(&dxq, (size_t) T * N / 32 * 36), "xq");
     ck(cudaMalloc(&dout, (size_t) E * N * 4), "out");
-    ck(cudaMalloc(&scr, k::native_expert_scratch_bytes(E, FF)), "scratch");
+    // n_embd is required: the tensor-core path keeps its half activations (x_half, x_mid) in this
+    // scratch, sized on n_embd.  Without it the TC branch wrote past the allocation.
+    ck(cudaMalloc(&scr, k::native_expert_scratch_bytes(E, FF, N)), "scratch");
     ck(cudaMalloc(&dptr, 8 * G), "p");
     ck(cudaMemcpy(dptr, ptr.data(), 8 * G, cudaMemcpyHostToDevice), "p");
     ck(cudaMalloc(&dstart, 4 * (G + 1)), "s");
@@ -118,7 +120,13 @@ int main(int argc, char** argv) {
     k::quantize_q8_1_rows(dx, T, N, dxq, nullptr);
     // NVFP4_BENCH_PHASE=1: gate/up + SwiGLU + quantize only, 2: down only (native_expert_set_mode), 0/unset: all
     if (const char* ph = std::getenv("NVFP4_BENCH_PHASE")) k::native_expert_set_mode(-1, std::atoi(ph));
-    auto run = [&] { k::native_expert_grouped(L, dptr, dstart, dng, ddst, dtok, G, E, dxq, scr, dout, nullptr); };
+    // cap_entries: the TC path reads it as the number of ACTIVATION rows to quantize (T); the
+    // dp4a path sizes its gate/up scratch with it while indexing by ENTRY (E).  NVFP4_BENCH_CAP
+    // picks which, so both can be exercised without one silently corrupting the other.
+    const char* tce = std::getenv("STRATA_NVFP4_TC");
+    const bool tc_on = !(tce && tce[0] == '0');
+    const int CAP = std::getenv("NVFP4_BENCH_CAP") ? std::atoi(std::getenv("NVFP4_BENCH_CAP")) : (tc_on ? T : E);
+    auto run = [&] { k::native_expert_grouped(L, dptr, dstart, dng, ddst, dtok, G, CAP, dxq, scr, dout, nullptr); };
     run();
     ck(cudaDeviceSynchronize(), "warm");
     std::vector<float> out((size_t) E * N);

@@ -1895,6 +1895,14 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
 }
 
 /// 0.1.43 (HIP, opt-in STRATA_PCIE_AUTO_SPLIT=1): PcieAuto also refines a layer split's shares, each stage by its own probed link.
+static bool nvfp4_tc_selected() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_NVFP4_TC");
+        return v && v[0] == '1';      // opt-in: STRATA_NVFP4_TC=1 turns it on
+    }();
+    return on;
+}
+
 static bool pcie_auto_split_ok() {
     static const bool on = [] { const char* v = std::getenv("STRATA_PCIE_AUTO_SPLIT"); return v != nullptr && std::atoi(v) != 0; }();   // opt-in until measured (HIP)
     return on;
@@ -6014,6 +6022,21 @@ int main(int argc, char** argv) {
                                  "shrinking the expert cache\n", (long long) (free_b >> 20), o.vram_reserve_mib);
             xcache.close();
             if (!shrink_to(keep_bytes)) break;
+        }
+        // STRATA_NVFP4_TC (default on, STRATA_NVFP4_TC=0 opts out): the NVFP4 expert path runs on the Volta
+        // tensor-core kernels (path C, ggml order read in registers).  The cache records the shape;
+        // no blob is permuted, so the dp4a reference and the MMQ prefill read the same bytes.
+        if (nvfp4_tc_selected()) {
+            const auto& tclay = strata::kernels::cpu::expert_layout();
+            if (tclay.native && !tclay.fmt.empty()) {
+                xcache.enable_nvfp4_tc(tclay.fmt[0].n_embd, tclay.fmt[0].n_ff);
+                // Path C: the kernel gathers its fragments out of ggml's own order in registers, so
+                // nothing is permuted in the arena and the MMQ prefill reads the same bytes.  Only the
+                // shape is recorded here.
+                std::fprintf(stderr, "strata generate: NVFP4 tensor-core experts on Volta "
+                                     "(n_embd %lld, n_ff %lld); blobs stay in ggml order\n",
+                             (long long) tclay.fmt[0].n_embd, (long long) tclay.fmt[0].n_ff);
+            }
         }
         if (failed > 0 && o.expert_cache > 0)
             std::fprintf(stderr, "strata generate: expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "

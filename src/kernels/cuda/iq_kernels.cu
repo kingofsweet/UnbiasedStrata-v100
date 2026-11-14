@@ -9,6 +9,23 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/native_nvfp4_tc.hpp"
+
+namespace {
+// Volta only: native_nvfp4_tc.cu is compiled for sm_70 and nothing else.
+bool nvfp4_tc_device() {
+    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!per_dev[dev]) {
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        per_dev[dev] = strata::kernels::native_nvfp4_tc_available(major * 10 + minor) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+}
+}  // namespace
 #include "strata/kernels/q8_1_finite.hpp"
 #include "s26_tsum.cuh"
 #include "slots.cuh"
@@ -3593,9 +3610,15 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     return L;
 }
 
-size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
+size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff, int64_t n_embd) {
     const size_t f = (size_t) cap * (size_t) n_ff * sizeof(float);
-    return 3 * ((f + 255) & ~(size_t) 255) + (((size_t) cap * (size_t) (n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255);
+    const size_t base = 3 * ((f + 255) & ~(size_t) 255) + (((size_t) cap * (size_t) (n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255);
+    // STRATA_NVFP4_TC needs half-precision activations after the q8_1 blocks.
+    // the halves the tensor-core path keeps (x_half, x_mid) plus its two row_scale arrays
+    const size_t xh = (size_t) cap * (size_t) (n_embd + n_ff) * sizeof(half);
+    const size_t rs = 2 * (size_t) cap * sizeof(float);
+    if (n_embd > 0) return base + ((xh + rs + 255) & ~(size_t) 255);
+    return base;
 }
 
 
@@ -4291,7 +4314,7 @@ bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& dow
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           int64_t grid_groups) {
+                           int64_t grid_groups, int64_t n_x_rows) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
     cudaStream_t s = (cudaStream_t) stream;
@@ -4359,6 +4382,72 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
     const bool v1 = g_grouped_v1;
     const int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
+    // Volta tensor-core NVFP4 experts (native_nvfp4_tc.cu).  Same group list, same entries, same
+    // SwiGLU and q8_1 tail as the dp4a path; only the projections run through mma.sync.m8n8k4.
+    // Opt-in (STRATA_NVFP4_TC=1): off by default, so the reference Split<40> dp4a path is what an
+    // unset environment runs.  The blob keeps ggml order (path C), so the prefill MMQ and every
+    // other reader still see the bytes they always saw.  Turning it on is a policy change.
+    static const bool nvfp4_tc = [] { const char* v = std::getenv("STRATA_NVFP4_TC"); return v && v[0] == '1'; }();
+    if (nvfp4_tc && L.gu_type == 40 && L.d_type == 40 && L.n_embd % 32 == 0 && L.n_ff % 32 == 0 && nvfp4_tc_device()) {
+        const size_t qb = ((size_t) cap_entries * (size_t) (L.n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255;
+        half* x_half = (half*) ((uint8_t*) scratch + 3 * fa + qb);
+        half* x_mid = x_half + (size_t) cap_entries * (size_t) L.n_embd;
+        // the quantizer divides an outlier row by 2^e; these carry that factor back to the epilogue.
+        // rs_tok is indexed by ACTIVATION row, rs_dst by OUTPUT row, and the scatter bridges them.
+        float* rs_tok = (float*) (x_mid + (size_t) cap_entries * (size_t) L.n_ff);
+        float* rs_dst = rs_tok + (size_t) cap_entries;
+        const size_t gub = (size_t) L.n_ff * (size_t) (L.n_embd / 64) * 36;   // gate, then up
+        const size_t dnb = (size_t) L.n_embd * (size_t) (L.n_ff / 64) * 36;
+        static const int gg_env = [] { const char* v = std::getenv("STRATA_TC_GG"); return v ? std::atoi(v) : 0; }();
+        const int gg = gg_env > 0 ? (gg_env < cap_groups ? gg_env : cap_groups)
+                                  : (int) ((gy > 0 && gy < cap_groups) ? gy : cap_groups);
+        // splitk is warps-per-block: 1 gives a one-warp block, whose occupancy cannot hide the
+        // weight stream latency.  STRATA_TC_SKGU / STRATA_TC_SKDN override for measurement.
+        static const int sk_gu = [] { const char* v = std::getenv("STRATA_TC_SKGU"); return v ? std::atoi(v) : 1; }();
+        static const int sk_dn = [] { const char* v = std::getenv("STRATA_TC_SKDN"); return v ? std::atoi(v) : 4; }();
+        // X holds n_x_rows TOKEN rows; the entries are cap_entries = n * top_k.  Quantizing
+        // cap_entries rows read ~10x past X (101 KiB at T=4, K=10) and wrote junk row_scale past
+        // the tokens.  Callers whose x_q8_1 is entry-indexed pass 0 and keep the old range.
+        static bool warned_nx0 = false;
+        if (!warned_nx0 && n_x_rows <= 0) {
+            warned_nx0 = true;
+            std::fprintf(stderr, "[nvfp4-tc] n_x_rows unset (peer/remote caller?): X quantization falls back "
+                                 "to cap_entries, which reads past x_q8_1.\n");
+        }
+        const int n_x = (int) (n_x_rows > 0 && n_x_rows < cap_entries ? n_x_rows : cap_entries);
+        if (g_exp_phase != 2) {
+            native_nvfp4_tc_quantize_activations(X, x_half, L.n_embd, n_x, s, rs_tok);
+            // gate/up write row e, as the dp4a path does, so the bounded SwiGLU below reads the same
+            // row it multiplies.  ent_dst is a PERMUTATION (verify_kernels.cu:1409 writes the entry's
+            // original index at its grouped position), so indexing gate by ent_dst made the bounded
+            // SwiGLU read another entry's row.  Only the down writes to ent_dst.
+            native_nvfp4_tc_rs_scatter_entries(rs_dst, rs_tok, nullptr, ent_tok, grp_start, n_groups, s);
+            native_nvfp4_tc_run(grp_ptr, 0, gub, L.tail_off, 0, x_half, grp_start, n_groups, ent_tok, nullptr, gate,
+                                L.n_embd, L.n_ff, n_x, 1, (int) L.n_ff, sk_gu, gg, s, nullptr, nullptr,
+                                nullptr, nullptr, rs_dst);
+            native_nvfp4_tc_run(grp_ptr, gub, gub, L.tail_off, 1, x_half, grp_start, n_groups, ent_tok, nullptr, up,
+                                L.n_embd, L.n_ff, n_x, 1, (int) L.n_ff, sk_gu, gg, s, nullptr, nullptr,
+                                nullptr, nullptr, rs_dst);
+            // SwiGLU and the q8_1 blocks in one pass over this call's entries (bitwise the two kernels')
+            {   // the bound is the call's entry range; size the grid for the whole buffer so the
+                // strided loop covers [grp_start[0], grp_start[*n_groups]) whatever it is
+                const long long nh_b = (long long) cap_entries * L.n_ff;
+                swiglu_q8_1_entries_kernel<<<(unsigned) ((nh_b + 255) / 256), 256, 0, s>>>(
+                    gate, up, grp_start, n_groups, (int) L.n_ff, hq);
+            }
+            // the down projection takes the SwiGLU output, as halves, over the same entries
+            native_nvfp4_tc_quantize_activations_entries(hq, x_mid, L.n_ff, grp_start, n_groups, s, rs_tok);
+            // the down indexes activations by ENTRY and writes out[ent_dst[e]], so its scatter does too
+            native_nvfp4_tc_rs_scatter_entries(rs_dst, rs_tok, ent_dst, nullptr, grp_start, n_groups, s);
+        }
+        if (g_exp_phase != 1) {
+            native_nvfp4_tc_run(grp_ptr, 2 * gub, dnb, L.tail_off, 2, x_mid, grp_start, n_groups, nullptr, ent_dst,
+                                out, L.n_ff, L.n_embd, (int) cap_entries, 1, (int) L.n_embd, sk_dn, gg, s, nullptr,
+                                nullptr, nullptr, nullptr, rs_dst);
+        }
+        check("native_expert_grouped/nvfp4_tc");
+        return;
+    }
     const int gu_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_embd == 2560 && gu_split(L.gu_type)) ? 16 : GU_ROWS;
     const dim3 ggu((unsigned) ((2 * L.n_ff + gu_rows - 1) / gu_rows), (unsigned) gy);
 #if STRATA_EXP_LAYOUTS

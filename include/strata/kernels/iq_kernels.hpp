@@ -63,7 +63,7 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept;
 
 /// Bytes of scratch `native_expert_grouped` needs for `cap_entries` entries.
-size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff);
+size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff, int64_t n_embd = 0);
 
 /// A770 port (STRATA_PF_XMX=2): up to kXmxGroupMax experts' products in one XMX launch, the weights decoded from the
 /// quantized rows into local memory.  Expert i: Y_i[cnt[i]][N] = X_i . W_i^T (X FP16, Y FP32, rows back to back).
@@ -82,7 +82,11 @@ void iq_xmx_grouped(int ty, const uint8_t* const* a, const uint8_t* const* b, co
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           int64_t grid_groups = 0);
+                           int64_t grid_groups = 0, int64_t n_x_rows = 0);
+/// `n_x_rows`: how many TOKEN rows `x_q8_1` really holds (a verify window's n, not max_t and not
+/// cap_entries).  0 keeps the old `cap_entries` range for callers whose x_q8_1 is entry-indexed
+/// (peer / remote experts); the NVFP4 tensor-core path needs the real count, because it indexes X
+/// by token while its entry kernels index by entry.
 /// true: `native_expert_grouped`'s launches before the group stride (STRATA_GROUPED_V1=1 at startup) - a block row
 /// per possible group, SwiGLU and the q8_1 quantization as two kernels over all cap_entries.  Bitwise the same results
 /// (native_grouped_parity checks it); kept for A/B timing.  Set before graph capture; captured graphs keep theirs.

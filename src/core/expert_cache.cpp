@@ -1,5 +1,6 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
+#include "strata/kernels/native_nvfp4_tc.hpp"
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
 // the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
@@ -596,6 +597,10 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
 }
 
 void ExpertCache::close() {
+    for (size_t i = 0; i < tc_scratch_.size(); ++i)
+        if (tc_scratch_[i] != nullptr) cudaFree(tc_scratch_[i]);
+    tc_scratch_.clear();
+    tc_scratch_bytes_.clear();
 #if defined(STRATA_USE_HIP)
     if (blocking_staging_) (void) cudaFreeHost(blocking_staging_);
     blocking_staging_ = nullptr;
@@ -672,6 +677,26 @@ const uint8_t* ExpertCache::device_slot(int32_t slot) const {
     return base_ + (size_t) slot * (size_t) blob_;
 }
 
+void* ExpertCache::tc_scratch_for(int dev, int64_t bytes) {
+    if (dev < 0) dev = 0;
+    if ((size_t) dev >= tc_scratch_.size()) {
+        tc_scratch_.resize((size_t) dev + 1, nullptr);
+        tc_scratch_bytes_.resize((size_t) dev + 1, 0);
+    }
+    if (tc_scratch_[(size_t) dev] != nullptr && tc_scratch_bytes_[(size_t) dev] >= bytes) return tc_scratch_[(size_t) dev];
+    if (tc_scratch_[(size_t) dev] != nullptr) cudaFree(tc_scratch_[(size_t) dev]);
+    void* p = nullptr;
+    if (cudaMalloc(&p, (size_t) bytes) != cudaSuccess) {
+        cudaGetLastError();
+        tc_scratch_[(size_t) dev] = nullptr;
+        tc_scratch_bytes_[(size_t) dev] = 0;
+        return nullptr;
+    }
+    tc_scratch_[(size_t) dev] = p;
+    tc_scratch_bytes_[(size_t) dev] = bytes;
+    return p;
+}
+
 bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream, std::string& err, int64_t bytes) {
     const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
     uint8_t* dst = device_slot(slot);
@@ -690,8 +715,29 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
         err = std::string("ExpertCache::fill_slot: ") + cudaGetErrorString(e);
         return false;
     }
+    if (nvfp4_tc_on()) {
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        void* scr = tc_scratch_for(dev, (int64_t) n);
+        if (scr == nullptr) {
+            err = "ExpertCache::fill_slot: the STRATA_NVFP4_TC prepack scratch could not be allocated";
+            return false;
+        }
+        strata::kernels::native_nvfp4_tc_prepack_expert(dst, scr, tc_n_embd_, tc_n_ff_, stream);
+    }
     ++fills_;
     return true;
+}
+
+// STRATA_NVFP4_TC: the tensor-core kernels read fragment order, so EVERY fill path must permute the
+// slot right after its copy.  The decode path reaches these three, not fill_slot.
+void ExpertCache::tc_prepack_slot(uint8_t* dst, void* stream) {
+    if (!nvfp4_tc_on() || dst == nullptr) return;
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    void* scr = tc_scratch_for(dev, (int64_t) blob_);
+    if (scr == nullptr) return;
+    strata::kernels::native_nvfp4_tc_prepack_expert(dst, scr, tc_n_embd_, tc_n_ff_, stream);
 }
 
 bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
@@ -722,6 +768,7 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
         return false;
     }
     ++fills_;
+    tc_prepack_slot(dst, (void*) 0);
     return true;
 }
 
@@ -739,6 +786,7 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
         return false;
     }
     ++fills_;
+    tc_prepack_slot(dst, (void*) 0);
     return true;
 }
 
@@ -763,6 +811,7 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
         }
     }
     ++fills_;
+    tc_prepack_slot(dst, (void*) 0);
     return true;
 }
 

@@ -38,6 +38,10 @@ struct PrefillStats {
     int64_t experts_direct = 0;     ///< ...of which MMQ read in their cache slots, not gathered (STRATA_MMQ_DIRECT=1)
     int64_t experts_cpu = 0;        ///< ...computed on the CPU pool instead of streamed (STRATA_PREFILL_CPU_SHARE)
     double cpu_share = 0;           ///< ...the share of the streamed ones it took last (measured by default)
+    int64_t tc_entries = 0;         ///< expert-entries the tensor-core path served (each: gate+up and down)
+    double tc_bytes = 0;            ///< their weight bytes, so the phase timings can be read as GB/s
+    int64_t tc_gu_bytes = 0;        ///< the pack's own gate/up matrix bytes per entry
+    int64_t tc_d_bytes = 0;         ///< ...and its down's
     double ms_ple = 0;
 };
 
