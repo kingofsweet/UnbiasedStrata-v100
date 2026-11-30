@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
     const int iters = argc > 7 ? std::atoi(argv[7]) : 200;
     const int NTOK = 8;
     if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
-    const int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry
+    const int64_t H = 2560, FF_FULL = 640, FF = std::getenv("BENCH_FF") ? std::atoll(std::getenv("BENCH_FF")) : FF_FULL;   // Flash-Next's expert geometry; BENCH_FF: a TP slice
     int failures = 0;
     cudaStream_t s;
     cudaStreamCreate(&s);
@@ -136,6 +136,13 @@ int main(int argc, char** argv) {
                 ++ndiff;
                 worst = std::fmax(worst, std::fabs((double) ref[i] - got[i]) / (std::fabs((double) ref[i]) + 1e-6));
             }
+        double sd = 0, sr = 0, md = 0, mr = 0;   // v100opt
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const double d = (double) got[i] - ref[i];
+            sd += d * d; sr += (double) ref[i] * ref[i];
+            md = std::fmax(md, std::fabs(d)); mr = std::fmax(mr, std::fabs((double) ref[i]));
+        }
+        const double rel_rms = std::sqrt(sd / (sr + 1e-30)), rel_max = md / (mr + 1e-30);
         auto time = [&](int m, int phase) {
             for (int i = 0; i < 10; ++i) run(m, phase);
             cudaEventRecord(e0, s);
@@ -158,7 +165,7 @@ int main(int argc, char** argv) {
                     mode, us[1][0], us[1][1], gu_b / us[1][1] / 1e3, us[1][2], d_b / us[1][2] / 1e3,
                     ndiff ? "DIFFERS" : "bitwise equal");
         if (ndiff) {
-            std::printf("          %zu of %zu outputs differ, worst rel %.2e\n", ndiff, ref.size(), worst);
+            std::printf("          %zu of %zu outputs differ, worst rel %.2e | rel rms %.2e | max/|ref|max %.2e\n", ndiff, ref.size(), worst, rel_rms, rel_max);
             ++failures;
         }
         K::native_expert_set_mode(-1, 0);

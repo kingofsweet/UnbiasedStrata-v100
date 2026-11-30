@@ -237,10 +237,31 @@ public:
     /// the share is on for chunks below 1024 tokens (STRATA_PREFILL_CPU_SHARE=0 turns it off).
     static void arm_cpu_share(bool applies, bool by_default = false);
 
+    /// v100opt TP prefill: this prompt path is one card of a tensor-parallel pair.  `rank` (0 or 1) and `geom`
+    /// (the FULL model's head geometry, as NativeDense::TpGeom) halve the GDN/QSA write geometry to this card's
+    /// half, exactly as generate.cpp's `gl` (line 4082) halves ssm_k_heads/ssm_v_heads/ssm_conv_channels/
+    /// ssm_value_dim/n_head/n_head_kv for the card session.  The prompt then writes the GDN recurrence, the conv
+    /// state and the QSA K/V pools directly in half-geometry (the KV pools are SPLIT: each card its own
+    /// half-heads), with no migration from a layer split.  rank < 0 (default): the full-geometry path, byte-
+    /// identical to before.  Set before `init` and `bytes_needed`.
+    struct TpGeom { int64_t hk = 0, hv = 0, s = 0, n_head = 0, n_kv = 0, head_dim = 0; };
+    void set_tp(int rank, const TpGeom& geom);
+
 private:
     static uint64_t bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                       bool owned_pages, bool src);
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;   ///< set_cpu_pool
+    int tp_rank_ = -1;                                ///< set_tp: -1 = full-geometry (default, unchanged)
+    TpGeom tp_geom_{};                                ///< set_tp: the FULL model geometry when tp_rank_ >= 0
+    /// Half the head geometry this prompt path writes (v100opt TP).  `full` is the file-scope full-geometry
+    /// constant (prefill.cpp: C=10240, ZV=6144, HV=48, HK=16); with tp_rank_ >= 0 each is the card's half
+    /// (C/2=5120, ZV/2=3072, HV/2=24, HK/2=8, n_head_kv/2), matching generate.cpp `gl` (line 4082).  Default
+    /// (tp_rank_ < 0): the full constant, byte-identical to today.
+    int64_t geo_C(int64_t full)  const { return tp_rank_ >= 0 ? full / 2 : full; }
+    int64_t geo_ZV(int64_t full) const { return tp_rank_ >= 0 ? full / 2 : full; }
+    int64_t geo_HV(int64_t full) const { return tp_rank_ >= 0 ? full / 2 : full; }
+    int64_t geo_HK(int64_t full) const { return tp_rank_ >= 0 ? full / 2 : full; }
+    int64_t geo_NKV(int64_t full) const { return tp_rank_ >= 0 ? full / 2 : full; }   ///< QSA KV pools split
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);

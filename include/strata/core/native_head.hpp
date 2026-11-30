@@ -27,6 +27,10 @@ public:
     /// Plan v0.3 P6: the GGUF blocks, for the verify window's multi-column head.
     const void* weights() const { return weights_; }
     int type() const { return type_; }
+    /// v100opt TP: the first vocabulary row this card holds (0 outside TP; rows [off, off + n_out) are loaded)
+    int64_t vocab_offset() const { return vocab_off_; }
+    /// v100opt TP: the vocabulary rows this card holds (the whole vocabulary outside TP)
+    int64_t rows() const { return n_out_; }
     /// The device whose memory holds the weights (the one current when `load` ran; -1 before).
     int device() const { return device_; }
     /// Bytes of one vocabulary row.
@@ -38,6 +42,7 @@ private:
     uint64_t bytes_ = 0;
     int n_in_ = 0, n_out_ = 0;
     int type_ = -1;
+    int64_t vocab_off_ = 0;
     int device_ = -1;
 };
 

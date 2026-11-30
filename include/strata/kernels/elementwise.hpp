@@ -112,6 +112,11 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
 /// wait_flag_ge launch it replaces is one dependent kernel node, ~2.4 us on a gfx1201 graph).
 void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
                                  int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream);
+/// v100opt STRATA_GPU_PLAN=1: copy ONLY CPU-miss rows from mapped memory (skips zero-filling hit rows;
+/// returns immediately when *skip == skip_val). Paired with native_moe_combine_multi_hits_select.
+void copy_miss_rows_from_mapped_unless(float* dst, const float* src, int64_t rows, int64_t width,
+                                       const int32_t* hit_rows, const int32_t* count,
+                                       const uint32_t* skip, uint32_t skip_val, void* stream);
 
 /// Plan v0.3 P3: the doorbell's payload and its ring in ONE kernel.  Copies `x` (n floats), `ids` and `weights`
 /// (k each) into the mapped host regions, fences, and increments the mapped sequence number - replacing three

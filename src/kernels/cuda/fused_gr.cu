@@ -2,6 +2,7 @@
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/kernels/q8_1_finite.hpp"   // #606: q8_1_ds
+#include "strata/kernels/hc_sfnx.hpp"   // STRATA_HC_SFNX
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -2215,6 +2216,11 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     m.xn = xn_scratch;
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;
+    if (a[0].q8_down != nullptr && a[0].q8_up != nullptr && hc_sfnx_enabled()) {   // STRATA_HC_SFNX=1: sFNX k_hc (converted Q8)
+        // v100opt P13: pass the original a[] (its q8_mixed / q8_il), not m.a's masked copy; hc_sfnx_read returns
+        // whether it wrote the q8_1 image (STRATA_HC_SFNX_QFUSE=1) so the caller skips its own quantize.
+        return hc_sfnx_read(a, n_tok, xn_scratch, stream);
+    }
     if (a[0].q8_down != nullptr && a[0].q8_up != nullptr) {   // inject: Q8_0 copy, or the BF16 rows
         launch_q8(m, xn_scratch, st, stamp_buf, stamp_i0);   // S23 experiment: STRATA_HC_Q8=1
         const cudaError_t eq = cudaGetLastError();
@@ -2354,6 +2360,20 @@ __global__ void __launch_bounds__(256) gr_dequant_q8_0_kernel(const uint8_t* __r
 
 void fused_gr_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, void* stream) {
     gr_dequant_q8_0_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(q8, bf16, n_blocks);
+}
+
+// v100opt: the same bf16 as gr_dequant_q8_0_kernel, from the sFNX layout (nb*32 int8 codes, then nb fp16 scales)
+__global__ void __launch_bounds__(256) gr_dequant_q8s_kernel(const uint8_t* __restrict__ q8s, uint16_t* __restrict__ out, int64_t nb) {
+    const int64_t b = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (b >= nb) return;
+    const uint16_t* sc = (const uint16_t*) (q8s + nb * 32);
+    const float d = __half2float(__ushort_as_half((unsigned short) sc[b]));
+    out[b * 32 + lane] = bf16_from_f32(d * (float) (int8_t) q8s[b * 32 + lane]);
+}
+
+void fused_gr_dequant_q8s(const uint8_t* q8s, uint16_t* bf16, int64_t n_blocks, void* stream) {
+    gr_dequant_q8s_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(q8s, bf16, n_blocks);
 }
 
 void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks, void* stream) {

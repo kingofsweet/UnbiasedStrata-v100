@@ -1,4 +1,5 @@
 #include "strata/core/native_head.hpp"
+#include "strata/core/native_dense.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -50,14 +51,20 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             err = "native head: truncated output.weight payload";
             return false;
         }
+        // v100opt TP: this card keeps its half of the vocabulary, one contiguous row range
+        const int tp_c = strata::core::NativeDense::tp_rank();
+        if (tp_c >= 0 && (n_out % 2) != 0) { err = "native head TP: odd vocabulary"; return false; }
+        const int64_t v_off = tp_c >= 0 ? (int64_t) tp_c * (n_out / 2) : 0, v_n = tp_c >= 0 ? n_out / 2 : n_out;
+        const uint64_t row_b = bytes / (uint64_t) n_out, up_bytes = row_b * (uint64_t) v_n;
+        const uint8_t* up_src = (const uint8_t*) gguf.tensor_data(*tensor) + row_b * (uint64_t) v_off;
         void* weights = nullptr;
         void* scratch = nullptr;
-        cudaError_t status = cudaMalloc(&weights, bytes);
+        cudaError_t status = cudaMalloc(&weights, up_bytes);
         if (status == cudaSuccess)
             status = cudaMalloc(&scratch, strata::kernels::native_q8_1_bytes((int) n_in, 1));
-        strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
+        strata::platform::advise_willneed(up_src, up_bytes);
         if (status == cudaSuccess)
-            status = cudaMemcpy(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice);
+            status = cudaMemcpy(weights, up_src, up_bytes, cudaMemcpyHostToDevice);
         if (status != cudaSuccess) {
             if (scratch) cudaFree(scratch);
             if (weights) cudaFree(weights);
@@ -67,9 +74,10 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         weights_ = weights;
         { int d = -1; if (cudaGetDevice(&d) == cudaSuccess) device_ = d; }
         scratch_ = scratch;
-        bytes_ = bytes;
+        bytes_ = up_bytes;
+        vocab_off_ = v_off;
         n_in_ = (int) n_in;
-        n_out_ = (int) n_out;
+        n_out_ = (int) v_n;
         type_ = (int) tensor->type;
         if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");

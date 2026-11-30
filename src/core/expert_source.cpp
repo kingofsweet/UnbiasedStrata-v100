@@ -1,6 +1,7 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
 #include "strata/core/foresight_swap.hpp"
+#include "strata/core/lookahead_gpu.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/remote_experts.hpp"
@@ -56,6 +57,11 @@
 #include <cerrno>
 #include <linux/aio_abi.h>   // the kernel's own asynchronous reads (io_submit): no library, allowed by Docker's seccomp
 #include <sys/syscall.h>
+#include <sched.h>      // v100opt pnpar: CPU affinity (the split's helper thread, the NUMA localize pass)
+#include <pthread.h>    // v100opt pnpar: pthread_setaffinity_np for a thread this file creates
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22   // Linux >= 5.14: fault a range's page-cache pages in, reading them
+#endif
 #endif
 
 // a 64-bit seek (as in pinned.cu): the 32-bit `fseek` wraps past 4 GiB, and the spelling differs per platform
@@ -654,6 +660,225 @@ FileExpertSource::IoCounters FileExpertSource::io_counters() const {
     c.crit_us = io_crit_us_.load(std::memory_order_relaxed);
     c.crit_n = io_crit_n_.load(std::memory_order_relaxed);
     return c;
+}
+
+#if defined(__linux__)
+namespace {
+/// The logical CPUs of a NUMA node (sysfs), read the same way the CPU pool reads them.
+std::vector<int> localize_node_cpus(int node) {
+    std::vector<int> cpus;
+    char path[128];
+    std::snprintf(path, sizeof path, "/sys/devices/system/node/node%d/cpulist", node);
+    FILE* fp = std::fopen(path, "r");
+    if (fp == nullptr) return cpus;
+    char line[4096];
+    if (std::fgets(line, sizeof line, fp)) {
+        const char* s = line;
+        while (*s != '\0') {
+            while (*s == ',' || *s == ' ') ++s;
+            if (*s == '\0') break;
+            char* end = nullptr;
+            const long a = std::strtol(s, &end, 10);
+            if (end == s) break;
+            long b = a;
+            if (*end == '-') { s = end + 1; b = std::strtol(s, &end, 10); }
+            for (long c = a; c <= b; ++c) cpus.push_back((int) c);
+            s = end;
+        }
+    }
+    std::fclose(fp);
+    return cpus;
+}
+/// Pages of [p, p+n) already in the page cache (mincore over the whole chunk; chunk <= 4 MiB keeps the mask small).
+int64_t localize_resident_pages(const void* p, size_t n) {
+    if (n == 0) return 0;
+    const uintptr_t a = (uintptr_t) p & ~(uintptr_t) 4095;
+    const uintptr_t e = ((uintptr_t) p + n + 4095) & ~(uintptr_t) 4095;
+    std::vector<unsigned char> vec((size_t) ((e - a) / 4096), 0);
+    if (mincore((void*) a, (size_t) (e - a), vec.data()) != 0) return -1;   // unknown
+    int64_t pages = 0;
+    for (unsigned char c : vec) pages += c & 1;
+    return pages;
+}
+}  // namespace
+#endif
+
+bool FileExpertSource::localize_numa(int nodes, bool migrate, NumaLocalize& out) {
+    out = NumaLocalize{};
+    out.nodes = nodes;
+#if !defined(__linux__)
+    (void) migrate;
+    return false;
+#else
+    // A usable mapping: the GGUF in place (three role regions in `maps_`), or experts.bin mapped in place
+    // (`base_`, one file).  The unbuffered O_DIRECT reads have no mapping to localize; the RAM complement
+    // needs no pass (it was allocated and filled once, the node is whatever cudaHostAlloc/the first reader chose).
+    if (nodes <= 1 || unmapped_ || base_ == nullptr || !direct_.empty()) return false;
+    if (role_ptr_.empty() && maps_.empty() && mapped_bytes_ == 0) return false;
+    const uint64_t page = 4096;
+    // Runs of consecutive experts with the same owner.  A run is localized by a thread pinned to the owner
+    // node so its first-touch lands there.
+    struct Run { int owner; uintptr_t a, b; };   // byte range [a,b) of one mapping
+    std::vector<Run> runs[2];
+    if (!role_ptr_.empty()) {
+        for (int64_t l = 0; l < n_layers_; ++l) {
+            for (int r = 0; r < 3; ++r) {
+                const size_t i = (size_t) (3 * l + r);
+                const size_t f = (size_t) role_file_[i];
+                if (f >= maps_.size() || role_ptr_[i] == nullptr) continue;
+                const Map& m = maps_[f];
+                for (int64_t e = 0; e < n_expert_; ++e) {
+                    const int owner = (int) expert_cpu_owner(l, e, n_expert_, nodes);
+                    if (owner < 0 || owner > 1) continue;
+                    const uintptr_t a = (uintptr_t) (role_ptr_[i] + (size_t) ((uint64_t) e * role_bytes_[i]));
+                    const uintptr_t b = (uintptr_t) (role_ptr_[i] + (size_t) ((uint64_t) (e + 1) * role_bytes_[i]));
+                    if (b > (uintptr_t) (m.base + m.bytes)) continue;
+                    // merge with the previous same-owner run only when truly adjacent
+                    if (!runs[owner].empty() && runs[owner].back().b == a) runs[owner].back().b = b;
+                    else runs[owner].push_back({owner, a, b});
+                }
+            }
+        }
+    } else {
+        for (int64_t l = 0; l < n_layers_; ++l) {
+            const uint64_t bb = layer_blob_bytes_[(size_t) l];
+            const uint64_t lo = layer_offsets_[(size_t) l];
+            if (bb == 0 || lo > mapped_bytes_) continue;
+            const uintptr_t a0 = (uintptr_t) base_;
+            for (int64_t e = 0; e < n_expert_; ++e) {
+                const int owner = (int) expert_cpu_owner(l, e, n_expert_, nodes);
+                if (owner < 0 || owner > 1) continue;
+                const uintptr_t a = a0 + (uintptr_t) (lo + (uint64_t) e * bb);
+                const uintptr_t b = a0 + (uintptr_t) (lo + (uint64_t) (e + 1) * bb);
+                if (b > a0 + (uintptr_t) mapped_bytes_) continue;
+                if (!runs[owner].empty() && runs[owner].back().b == a) runs[owner].back().b = b;
+                else runs[owner].push_back({owner, a, b});
+            }
+        }
+    }
+    for (int nd = 0; nd < 2; ++nd) {
+        for (const Run& r : runs[nd]) out.wanted_bytes[nd] += (int64_t) (r.b - r.a);
+    }
+    if (runs[0].empty() && runs[1].empty()) return false;
+
+    // --- 1. first touch: populate each owner's ranges from a thread pinned to that owner's CPUs ---
+    const bool populate_ok = [] {
+        // MADV_POPULATE_READ is Linux >= 5.14; a failed probe on a small private mapping says the kernel lacks it.
+        void* t = mmap(nullptr, 2 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (t == MAP_FAILED) return false;
+        const bool ok = madvise(t, 2 * 4096, MADV_POPULATE_READ) == 0;
+        munmap(t, 2 * 4096);
+        return ok;
+    }();
+    out.used_populate = populate_ok;
+    std::atomic<int64_t> pop_pages[2] = {0, 0}, range_pages(0), already_resident(0);
+    std::vector<std::thread> ths;
+    for (int nd = 0; nd < 2; ++nd) {
+        if (runs[nd].empty()) continue;
+        const std::vector<int> cpus = localize_node_cpus(nd);
+        const int pin = cpus.empty() ? -1 : cpus[cpus.size() / 2];
+        ths.emplace_back([&, nd, pin] {
+            if (pin >= 0) {
+                cpu_set_t set;
+                CPU_ZERO(&set);
+                CPU_SET(pin, &set);
+                (void) pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+            }
+            for (const Run& r : runs[nd]) {
+                // chunked so each mincore mask stays <= 4 MiB worth of pages
+                for (uintptr_t at = r.a; at < r.b; at += 4ull * 1024 * 1024) {
+                    const size_t len = (size_t) std::min<uintptr_t>(4ull * 1024 * 1024, r.b - at);
+                    const int64_t before = localize_resident_pages((void*) at, len);
+                    if (populate_ok) {
+                        if (madvise((void*) at, len, MADV_POPULATE_READ) != 0) {
+                            // fallback: fault one byte per page from this pinned thread
+                            volatile const unsigned char* q = (const unsigned char*) at;
+                            for (size_t o = 0; o < len; o += page) (void) q[o];
+                        }
+                    } else {
+                        volatile const unsigned char* q = (const unsigned char*) at;
+                        for (size_t o = 0; o < len; o += page) (void) q[o];
+                    }
+                    const int64_t after = localize_resident_pages((void*) at, len);
+                    if (before >= 0 && after >= 0) {
+                        if (after > before) pop_pages[nd].fetch_add(after - before, std::memory_order_relaxed);
+                        else already_resident.fetch_add(before, std::memory_order_relaxed);
+                    }
+                    range_pages.fetch_add((int64_t) ((len + page - 1) / page), std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (std::thread& t : ths) t.join();
+    for (int nd = 0; nd < 2; ++nd) out.populated_pages[nd] = pop_pages[nd].load();
+    out.range_pages = range_pages.load();
+    out.already_resident_pages = already_resident.load();
+
+    // --- 2. audit (move_pages): where the pages of each owner actually are; migrate when asked and permitted ---
+    // move_pages needs CAP_SYS_NICE (EPERM otherwise - probe prof/pnpar_movepages_probe.c on this host).
+    // Pass A asks the kernel where each owner's pages are (status only).  Pass B - only when asked for -
+    // migrates the misplaced ones, up to a bounded number so a cold pass cannot spend the whole run moving
+    // 42 GiB of page-cache pages; the cap is reported through `move_fail_pages`.
+    const int st_batch = 512;   // pages per move_pages call
+    const int64_t migrate_cap = 1 << 19;   // pages: 2 GiB of misplaced bytes per pass
+    std::vector<void*> ptrs(st_batch);
+    std::vector<int> status(st_batch), targets(st_batch);
+    std::vector<void*> misplaced;
+    bool audit_ok = true;
+    for (int nd = 0; nd < 2 && audit_ok; ++nd) {
+        for (const Run& r : runs[nd]) {
+            for (uintptr_t at = r.a; at < r.b && audit_ok; at += (uintptr_t) st_batch * page) {
+                int n = 0;
+                for (uintptr_t p = at; p < r.b && n < st_batch; p += page, ++n) ptrs[n] = (void*) p;
+                for (int i = 0; i < n; ++i) status[i] = -1;
+                errno = 0;
+                const long rc = syscall(SYS_move_pages, 0, (unsigned long) n, ptrs.data(),
+                                        nullptr, status.data(), 0);
+                if (rc != 0) {   // EPERM: no CAP_SYS_NICE in this container; ENOSYS: no such syscall
+                    if (errno == EPERM || errno == ENOSYS) audit_ok = false;
+                    break;
+                }
+                for (int i = 0; i < n; ++i) {
+                    if (status[i] < 0) { ++out.other_pages; continue; }   // unmapped / unknown
+                    if (status[i] == nd) { ++out.node_pages[nd]; continue; }
+                    ++out.misplaced_pages;
+                    if (status[i] <= 1) ++out.node_pages[status[i]];
+                    else ++out.other_pages;
+                    if (migrate && (int64_t) misplaced.size() < migrate_cap) misplaced.push_back(ptrs[i]);
+                }
+            }
+        }
+    }
+    out.move_pages_permitted = audit_ok;
+    if (migrate && audit_ok && !misplaced.empty()) {
+        // A migration request reports the node the page ENDED on: on its owner it is a moved page, anywhere
+        // else the kernel refused it (a shared or pinned page refuses with a status < 0 or the old node).
+        for (size_t b0 = 0; b0 < misplaced.size(); b0 += (size_t) st_batch) {
+            const int n = (int) std::min<size_t>((size_t) st_batch, misplaced.size() - b0);
+            const int nd_owner = -1;   // the owner is the run's node; kept per-page through targets below
+            (void) nd_owner;
+            for (int i = 0; i < n; ++i) {
+                // every page in `misplaced` belongs to the node of the run it came from; re-derive it
+                uintptr_t ad = (uintptr_t) misplaced[(size_t) (b0 + i)];
+                int owner = 0;
+                for (int q = 0; q < 2; ++q)
+                    for (const Run& r : runs[q])
+                        if (ad >= r.a && ad < r.b) { owner = q; break; }
+                targets[i] = owner;
+                status[i] = -1;
+            }
+            errno = 0;
+            const long rc = syscall(SYS_move_pages, 0, (unsigned long) n, misplaced.data() + b0,
+                                    targets.data(), status.data(), 0);
+            if (rc != 0) { out.move_fail_pages += n; if (errno == EPERM) break; continue; }
+            for (int i = 0; i < n; ++i) {
+                if (status[i] >= 0 && status[i] == targets[i]) ++out.moved_pages;
+                else ++out.move_fail_pages;
+            }
+        }
+    }
+    return true;
+#endif
 }
 
 void FileExpertSource::set_io_prefetch(bool on, int threads) {
@@ -2213,18 +2438,68 @@ RouterLookahead::~RouterLookahead() {
         quit_ = true;
     }
     cv_.notify_all();
+    probe_cv_.notify_all();
     if (thread_.joinable()) thread_.join();
+}
+
+// v100opt fsmin (spec 1): build the ordered rank-major publication list from the predictor's already-ranked
+// candidates and hand it to the swap.  `rank_of` holds, per non-resident expert, its smallest token rank in this
+// layer; publish all rank-0 proposals, then rank-1, etc., deduped, at most `cap` ids for this layer.  OFF path:
+// the predictor publishes `want` exactly as bin-fsm3 did (this function is never called).
+static void fs_publish_minimal(ForesightSwap* fs, ExpertSource* src, int64_t layer,
+                               const std::vector<std::pair<int, int32_t>>& rank_of, int ranks, int cap) {
+    if (cap <= 0 || ranks <= 0) return;
+    std::vector<int32_t> out;
+    out.reserve((size_t) cap);
+    for (int r = 0; r < ranks; ++r) {
+        for (const auto& kv : rank_of) {
+            if (kv.first != r) continue;
+            const int32_t e = kv.second;
+            if (std::find(out.begin(), out.end(), e) == out.end()) out.push_back(e);
+            if ((int) out.size() >= cap) break;
+        }
+        if ((int) out.size() >= cap) break;
+    }
+    for (const int32_t e : out) fs->predict(src, layer, e);
 }
 
 void RouterLookahead::set_foresight(ForesightSwap* fs) {
     for (;;) {
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (fs != nullptr || !busy_) { fs_ = fs; return; }
+            // v100opt fsm3: fs_active_ is the async predictor's turn (run_async), raised in the same critical
+            // section that reads fs_ when a job is processed.  Detaching therefore waits for a predict already
+            // running AND refuses to hand the swap to a job that has not been processed yet: once this call
+            // returned, fs_ is null for every job the queue still holds, and none of them can issue a copy.
+            // busy_ stays the sync run() guard, untouched.
+            if (fs != nullptr || (!busy_ && fs_active_ == 0)) {
+                fs_ = fs;
+                // v100opt fsmin: a lock-free mirror of the swap's minimal knobs, read every window by the
+                // predictor's per-token loop (deref-free).  Detaching (fs == nullptr) clears them.
+                fs_min_on_ = (fs != nullptr) && fs->minimal;
+                fs_min_ranks_ = fs != nullptr ? fs->min_ranks : 2;
+                fs_min_per_layer_ = fs != nullptr ? fs->min_per_layer : 2;
+                return;
+            }
         }
         // detaching: a prediction in progress finishes first (the swap space is about to go away)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+}
+
+int64_t RouterLookahead::foresight_active() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return fs_active_;
+}
+
+// v100opt lagpu.  A non-owning pointer to the GPU predictor; nullptr (the default everywhere) keeps the CPU
+// path exactly as before.  Setting it from the start-up thread before predictions flow is the only mutation.
+void RouterLookahead::set_gpu(LookaheadGpu* lg) { la_gpu_.store(lg, std::memory_order_relaxed); }
+
+bool RouterLookahead::set_gpu_router(int layer, const void* dev_bits, uint64_t bytes, std::string& err) {
+    LookaheadGpu* lg = la_gpu_.load(std::memory_order_relaxed);
+    if (lg == nullptr) { err = "RouterLookahead::set_gpu_router: the GPU path is off"; return false; }
+    return lg->set_router(layer, dev_bits, bytes, err);
 }
 
 bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t n_embd, int64_t n_expert, int k,
@@ -2239,18 +2514,155 @@ bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t 
     k_ = k < 1 ? 1 : k > (int) n_expert ? (int) n_expert : k;
     src_ = src;
     x_.assign((size_t) (8 * n_embd), 0.f);
+    // v100opt lagpu3: set_gpu_async() runs before start() in the engine wiring, so this read is settled.
+    // Default (OFF): the M1/M2 predictor `run()` exactly as bin-lagpu/bin-lagpu2.
+    // v100opt lagpu3d (measurement + pacing, both default OFF-neutral): STRATA_LOOKAHEAD_DIAG=<N> arms one
+    // diag line every N gate checks (unset or 0: diag_report is never called, no branch is taken anywhere);
+    // STRATA_LOOKAHEAD_PROBE_US sets the predictor's probe wait, defaulting to the 2000 microseconds the M3
+    // loop already slept.  Read here, once, before the predictor thread starts.
+    if (const char* dv = std::getenv("STRATA_LOOKAHEAD_DIAG"); dv != nullptr) {
+        const int n = std::atoi(dv);
+        diag_n_ = n > 0 ? n : 0;
+    }
+    if (const char* pv = std::getenv("STRATA_LOOKAHEAD_PROBE_US"); pv != nullptr) {
+        const int us = std::atoi(pv);
+        if (us >= 0) probe_wait_us_ = us;
+    }
     thread_ = std::thread([this] {
         strata::aux_cpus::pin_current_thread();
-        run();
+        if (la_async_) run_async();
+        else run();
     });
     return true;
 }
 
+// v100opt lahorizons (spec-lookahead-horizons).  All of this is measurement-only and default OFF: with
+// STRATA_LOOKAHEAD_HORIZONS unset set_horizons() is never called with a valid list, horizons_ stays empty,
+// submit() enqueues exactly the bin-lagpu3 job, and run_async()/stats_score() take no new branch.
+void RouterLookahead::set_horizons(std::vector<int> hs) {
+    // valid: 2..LA_MAX_HORIZON, deduped, sorted ascending.  Anything else turns horizons off (empty).
+    std::sort(hs.begin(), hs.end());
+    hs.erase(std::unique(hs.begin(), hs.end()), hs.end());
+    std::vector<int> clean;
+    for (int h : hs) if (h >= 2 && h <= LA_MAX_HORIZON) clean.push_back(h);
+    horizons_ = std::move(clean);
+}
+
+// The independent per-layer diagnostic clock.  Monotone per card: every dispatch of a layer advances a
+// single global tick and records it for that layer, so la_clock_get(target) is the tick at which the
+// target was last dispatched (0 = never).  It is fed from the real dispatch point (expert_pool_dispatch_multi),
+// not from Foresight.  A plain relaxed atomic store is enough: the clock only orders measurements, it never
+// gates a prediction, and the dispatch thread is the sole writer.
+void RouterLookahead::dispatch_clock(int64_t layer) {
+    if (la_layer_clock_ == nullptr || layer < 0 || layer >= (int64_t) la_clock_size_) return;
+    ++la_clock_tick_;
+    la_layer_clock_[(size_t) layer].store(la_clock_tick_, std::memory_order_relaxed);
+}
+
+uint64_t RouterLookahead::la_clock_get(int64_t layer) const {
+    if (la_layer_clock_ == nullptr || layer < 0 || layer >= (int64_t) la_clock_size_) return 0;
+    return la_layer_clock_[(size_t) layer].load(std::memory_order_relaxed);
+}
+
+// Pure classification of one publication against the layer clock.  target_clock == 0 means the target
+// layer has not been dispatched yet at observation time.  Ordering:
+//   DICTATED         : sub_clock > target_clock          (the job was handed in after the target dispatched)
+//   STALE_AT_PUBLISH : 0 < target_clock and pub_clock > target_clock (published after the target dispatched)
+//   NO_TARGET_DISPATCH: target_clock == 0                 (target never dispatched when observed)
+//   BEFORE_TARGET    : otherwise, pub_clock <= target_clock and sub_clock <= target_clock
+//                      (at publish time the card had not reached the target: the spec's criterion)
+int RouterLookahead::classify_publish(uint64_t sub_clock, uint64_t pub_clock, uint64_t target_clock) {
+    if (target_clock == 0) return LA_VER_NO_TARGET_DISPATCH;
+    if (sub_clock > target_clock) return LA_VER_DICTATED;
+    if (pub_clock > target_clock) return LA_VER_STALE_AT_PUBLISH;
+    return LA_VER_BEFORE_TARGET;
+}
+
 void RouterLookahead::submit(int64_t layer, const float* x, int64_t n_tok, const int32_t* host_res) {
     if (layer + 1 >= (int64_t) routers_.size() || n_tok <= 0 || x == nullptr) return;
+    if (la_async_) {   // v100opt lagpu3 (STRATA_LOOKAHEAD_GPU_ASYNC=1): the bounded async job queue.
+        // The dispatch is NEVER blocked here either: a full queue is a counted drop, exactly like the
+        // busy_ skip of the default path.  The job carries its own copy of x (the predictor consumes
+        // jobs in order; the ring slot keeps the rows alive until its logits were copied out).
+        std::lock_guard<std::mutex> lk(mu_);
+        if (jq_n >= LA_JOBQ) {
+            skipped_.fetch_add(1, std::memory_order_relaxed);
+            if (phase_) dropped_.fetch_add(1, std::memory_order_relaxed);
+            async_drops_.fetch_add(1, std::memory_order_relaxed);
+            if (diag_n_ != 0) diag_jobdrop_.fetch_add(1, std::memory_order_relaxed);   // lagpu3d, measurement only
+            return;
+        }
+        Job& j = jobs_[(jq_head + jq_n) % LA_JOBQ];
+        j.nt = std::min<int64_t>(n_tok, 8);
+        j.x.assign((size_t) (j.nt * n_embd_), 0.f);
+        std::memcpy(j.x.data(), x, (size_t) (j.nt * n_embd_) * sizeof(float));
+        j.layer = layer + 1;
+        j.host_res = host_res;
+        j.sub_gen = gen_.load(std::memory_order_relaxed);
+        j.horizon = 0;                         // lahorizons: the normal l+1 job
+        j.sub_clock = la_clock_tick_;          // layer-clock reading at hand-off (verdict only)
+
+        j.sub_ns = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch()).count();
+        // lagpu3d (measurement only): the dispatch's own two counts, taken where the job is accepted.  j.sub_ns
+        // is the instant the stamp's clock starts - submit-to-stamp is later measured against it.
+        if (diag_n_ != 0) diag_disp_.fetch_add(1, std::memory_order_relaxed);
+        ++jq_n;
+        if (jq_n > aq_depth_max_) aq_depth_max_ = jq_n;
+        // v100opt lahorizons (default OFF: horizons_ empty, this loop never runs, submit() is bin-lagpu3).
+        // After the l+1 job, hand one MEASUREMENT job per valid horizon target L+H, sharing this dispatch's
+        // rows.  A full queue or an out-of-range target is a counted per-horizon jobdrop, never a blocked
+        // dispatch, and it can only ever affect a horizon (the l+1 job is already enqueued above).  The
+        // predictor below uses routers_[target] and the target's host_res filtering, never the l+1 router
+        // relabeled.  This is measurement only: routing, top-k and token selection are untouched.
+        if (!horizons_.empty()) {
+            const int nh = (int) horizons_.size();
+            const int64_t nt_h = std::min<int64_t>(n_tok, 8);
+            const uint64_t sub_clock_h = la_clock_tick_;
+            for (int hi = 0; hi < nh; ++hi) {
+                const int64_t target = layer + horizons_[(size_t) hi];
+                if (target < 1 || target >= (int64_t) routers_.size()) {
+                    hcount_[(size_t) hi].jobdrop.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (jq_n >= LA_JOBQ) {
+                    hcount_[(size_t) hi].jobdrop.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                Job& hj = jobs_[(jq_head + jq_n) % LA_JOBQ];
+                hj.nt = nt_h;
+                hj.x.assign((size_t) (nt_h * n_embd_), 0.f);
+                std::memcpy(hj.x.data(), x, (size_t) (nt_h * n_embd_) * sizeof(float));
+                hj.layer = target;                       // the TARGET layer, not relabeled l+1
+                hj.host_res = host_res;
+                hj.sub_gen = gen_.load(std::memory_order_relaxed);
+                hj.sub_ns = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch()).count();
+                hj.horizon = horizons_[(size_t) hi];
+                hj.sub_clock = sub_clock_h;
+                ++jq_n;
+                if (jq_n > aq_depth_max_) aq_depth_max_ = jq_n;
+                hcount_[(size_t) hi].submitted.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        cv_.notify_one();
+        probe_cv_.notify_one();     // a fresh job wakes the probe early
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (busy_ || pending_) { skipped_.fetch_add(1, std::memory_order_relaxed); return; }
+        // v100opt lagpu2 counters (spec study item 3): the dispatch is NEVER blocked here - a refused
+        // submit is a dropped prediction, and the backlog is at most one job (pending_) plus the one
+        // running (busy_), so the queue depth is 0/1 by construction and its maximum is reported.
+        if (busy_ || pending_) {
+            skipped_.fetch_add(1, std::memory_order_relaxed);
+            if (phase_) dropped_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        sub_ns_ = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch()).count();
+        const int depth = 1 + (busy_ ? 1 : 0);
+        if (depth > q_depth_max_) q_depth_max_ = depth;
         n_tok_ = std::min<int64_t>(n_tok, 8);
         std::memcpy(x_.data(), x, (size_t) (n_tok_ * n_embd_) * sizeof(float));
         layer_ = layer + 1;
@@ -2259,6 +2671,46 @@ void RouterLookahead::submit(int64_t layer, const float* x, int64_t n_tok, const
         pending_ = true;
     }
     cv_.notify_one();
+}
+
+// v100opt lagpu3d (spec-gpu-lookahead-m3 diagnostic, STRATA_LOOKAHEAD_DIAG=<N>, measurement only, default
+// OFF): ONE bounded line every diag_n_ gate checks, emitted from stats_score - the path the serve-mode
+// dispatch really walks (generate.cpp's final `lookahead gpu async` summary is not reached in serve-mode, so
+// without this the async counters stay unobservable).  It reads counters only: it never gates a prediction,
+// never waits, never touches the GPU and never holds mu_.  Late has a precise meaning here: the gate is an
+// exact equality against gen_ + 1, so a stamp written by a window the dispatch already left can never
+// satisfy it again, whatever the predictor does afterwards.
+void RouterLookahead::diag_report(int64_t layer) {
+    const int64_t pub_n = diag_pub_n_.load(std::memory_order_relaxed);
+    const double pub_avg = pub_n ? (double) diag_pub_us_sum_.load(std::memory_order_relaxed) / (double) pub_n : 0.0;
+    std::fprintf(stderr,
+                 "strata lookahead diag: %llu gate checks (layer %lld); gate hit %llu, never stamped %llu, "
+                 "stamped-but-earlier-window %llu, stamped-ahead %llu; gen_ %llu, last stamp sub_gen %llu for "
+                 "layer %lld; async %lld, stats %lld; job-queue max depth %d; disp %lld, job-drops %lld, "
+                 "ring-submits %lld, ring-drops "
+                 "%lld, collected %lld, expired-late %lld, in-flight %lld; probe sleeps %lld (max %.3f ms); "
+                 "submit->stamp avg %.3f ms max %.3f ms\n",
+                 (unsigned long long) diag_calls_, (long long) layer,
+                 (unsigned long long) diag_gate_hit_, (unsigned long long) diag_gate_none_,
+                 (unsigned long long) diag_gate_old_, (unsigned long long) diag_gate_ahead_,
+                 (unsigned long long) gen_.load(std::memory_order_relaxed),
+                 (unsigned long long) diag_subgen_.load(std::memory_order_relaxed),
+                 (long long) diag_pub_layer_.load(std::memory_order_relaxed),
+                 (long long) diag_async_on_.load(std::memory_order_relaxed),
+                 (long long) diag_stats_on_.load(std::memory_order_relaxed),
+                 aq_depth_max_,
+                 (long long) diag_disp_.load(std::memory_order_relaxed),
+                 (long long) diag_jobdrop_.load(std::memory_order_relaxed),
+                 (long long) diag_sub_.load(std::memory_order_relaxed),
+                 (long long) diag_ringdrop_.load(std::memory_order_relaxed),
+                 (long long) diag_col_.load(std::memory_order_relaxed),
+                 (long long) diag_exp_.load(std::memory_order_relaxed),
+                 (long long) diag_inflight_.load(std::memory_order_relaxed),
+                 (long long) diag_probe_n_.load(std::memory_order_relaxed),
+                 (double) diag_probe_us_max_.load(std::memory_order_relaxed) / 1000.0,
+                 pub_avg,
+                 (double) diag_pub_us_max_.load(std::memory_order_relaxed) / 1000.0);
+    std::fflush(stderr);
 }
 
 void RouterLookahead::enable_stats(int64_t n_layers) {
@@ -2270,13 +2722,64 @@ void RouterLookahead::enable_stats(int64_t n_layers) {
     pvote_.reset(new std::atomic<int32_t>[(size_t) (n_layers * kVoteN)]);
     for (int64_t i = 0; i < n_layers * kVoteN; ++i) pvote_[(size_t) i].store(0, std::memory_order_relaxed);
     stats_on_ = true;
+    diag_stats_on_.store(1, std::memory_order_relaxed);   // lagpu3d: the diag line can state that stats are armed
+    // v100opt lahorizons (default OFF: horizons_on() is false, nothing here runs, no allocation).
+    // v100opt latiming (spec-lookahead-l1-timing): with STRATA_LOOKAHEAD_TIMING=1 the SAME arrays are armed
+    // for the normal l+1 job alone - one slot appended after the horizon slots (ht_slot_).  horizons_ stays
+    // untouched, so submit() never enqueues a second job and no GPU request is added.
+    ht_slot_ = timing_ ? (int) horizons_.size() : -1;
+    if (horizons_on() || timing_) {
+        const int nh = (int) horizons_.size() + (timing_ ? 1 : 0);
+        hwords_ = words_;
+        // The layer clock: monotone per card, fed from the real dispatch point (expert_pool_dispatch_multi).
+        la_clock_size_ = n_layers;
+        la_clock_tick_ = 0;
+        la_layer_clock_.reset(new std::atomic<uint64_t>[(size_t) n_layers]);
+        for (int64_t i = 0; i < n_layers; ++i) la_layer_clock_[(size_t) i].store(0, std::memory_order_relaxed);
+        // Horizon top-32 masks: [layer][hidx][hwords_], stamped by the predictor, read by stats_score.
+        hmask_.reset(new std::atomic<uint64_t>[(size_t) (n_layers * nh * hwords_)]);
+        for (int64_t i = 0; i < n_layers * nh * hwords_; ++i) hmask_[(size_t) i].store(0, std::memory_order_relaxed);
+        hcount_.clear();
+        hcount_.resize((size_t) nh);   // HorizonCounters holds atomics: resize default-constructs them
+
+        hp_pubclock_.reset(new std::atomic<uint64_t>[(size_t) (n_layers * nh)]);
+        hp_subclock_.reset(new std::atomic<uint64_t>[(size_t) (n_layers * nh)]);
+        hp_verdict_.reset(new std::atomic<int32_t>[(size_t) (n_layers * nh)]);
+        for (int64_t i = 0; i < n_layers * nh; ++i) {
+            hp_pubclock_[(size_t) i].store(0, std::memory_order_relaxed);
+            hp_subclock_[(size_t) i].store(0, std::memory_order_relaxed);
+            hp_verdict_[(size_t) i].store(-1, std::memory_order_relaxed);
+        }
+        if (timing_) {   // v100opt latiming: exact wall submit->publish accumulators start at zero
+            tl_wall_us_sum_.store(0, std::memory_order_relaxed);
+            tl_wall_us_max_.store(0, std::memory_order_relaxed);
+            for (int i = 0; i < 8; ++i) tl_wall_bucket_[i].store(0, std::memory_order_relaxed);
+        }
+
+    }
 }
 
 // the dispatch thread: score the prediction made for `layer` against the experts it routes outside the GPU cache
 void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, const int32_t* host_res, int pcie_num) {
     if (!stats_on_ || layer < 1 || layer >= (int64_t) routers_.size()) return;
     ++st_layers_;
-    if (pstamp_[(size_t) layer].load(std::memory_order_acquire) != gen_.load(std::memory_order_relaxed) + 1) {
+    // v100opt lagpu3d (measurement only, STRATA_LOOKAHEAD_DIAG=<N>, default OFF - with it unset diag_n_ is
+    // 0, this block does nothing and the gate below is the M1/M2 gate unchanged): classify WHY a layer did
+    // or did not pass the gate.  `stamp == 0` means no prediction was ever published for this layer; a stamp
+    // between 1 and gen_ means one WAS published, but by a window the dispatch had already left.  The two
+    // states are invisible to the existing counters, and they separate a dead path from a live path that
+    // publishes too late - which is exactly what the missing per-window stats cannot tell on their own.
+    const uint64_t stamp_ = pstamp_[(size_t) layer].load(std::memory_order_acquire);
+    const uint64_t want_ = gen_.load(std::memory_order_relaxed) + 1;
+    if (diag_n_ != 0) {
+        ++diag_calls_;
+        if (stamp_ == want_) ++diag_gate_hit_;
+        else if (stamp_ == 0) ++diag_gate_none_;
+        else if (stamp_ < want_) ++diag_gate_old_;
+        else ++diag_gate_ahead_;
+        if ((diag_calls_ % (uint64_t) diag_n_) == 0) diag_report(layer);
+    }
+    if (stamp_ != want_) {
         ++st_nopred_;
         return;
     }
@@ -2329,6 +2832,39 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
         st_hit_[s] += hit;
         st_pred_[s] += np;
     }
+    // v100opt lahorizons: when the card actually routes this layer, `act` is the real non-resident set of
+    // this layer (the target of a horizon job handed in H layers earlier).  Score each horizon's stored
+    // top-32 mask against it: recall over the needed non-residents and full coverage.  Compares the
+    // PREDICTION to the REAL routing only; never changes a routing decision.  Default OFF (hmask_ null).
+    // v100opt latiming: the l+1 timing slot is appended after the horizon slots, so the mask array holds
+    // horizons_.size() + 1 slots when it is armed.  With timing off this is exactly horizons_.size().
+    const int ht_slots = (int) horizons_.size() + (ht_slot_ >= 0 ? 1 : 0);
+    if (hmask_ != nullptr && ht_slots > 0) {
+        const int nh = ht_slots;
+        for (int hi = 0; hi < nh; ++hi) {
+            int hit = 0, need = 0;
+            for (int64_t w = 0; w < hwords_; ++w) {
+                const uint64_t hm = hmask_[(size_t) ((layer * nh + hi) * hwords_ + w)].load(std::memory_order_relaxed);
+                const uint64_t a  = act[(size_t) w];
+                hit += (int) la_pc64(hm & a);
+                need += (int) la_pc64(a);
+            }
+            if (need > 0) {
+                int covered = 1;
+                for (int64_t w = 0; w < hwords_; ++w) {
+                    const uint64_t hm = hmask_[(size_t) ((layer * nh + hi) * hwords_ + w)].load(std::memory_order_relaxed);
+                    const uint64_t a  = act[(size_t) w];
+                    if ((a & ~hm) != 0) { covered = 0; break; }
+                }
+                hcount_[(size_t) hi].score_seen.fetch_add(1, std::memory_order_relaxed);
+                hcount_[(size_t) hi].recall_hit.fetch_add((uint64_t) hit, std::memory_order_relaxed);
+                hcount_[(size_t) hi].recall_actual.fetch_add((uint64_t) need, std::memory_order_relaxed);
+                hcount_[(size_t) hi].nonresid_hit.fetch_add((uint64_t) hit, std::memory_order_relaxed);
+                hcount_[(size_t) hi].nonresid_actual.fetch_add((uint64_t) need, std::memory_order_relaxed);
+                if (covered) hcount_[(size_t) hi].full_cover.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
     if (layer == (int64_t) routers_.size() - 1 && (++st_windows_ % 100) == 0) {
         const uint64_t scored = st_layers_ - st_nopred_;
         std::fprintf(stderr, "strata lookahead stats: %llu windows, %llu layers scored, %llu without a prediction (%.1f%%); "
@@ -2338,6 +2874,29 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
                      scored ? (double) st_actual_ / (double) scored : 0.0);
         std::fprintf(stderr, " predictor thread %.2f ms/window;",
                      (double) busy_us_.load(std::memory_order_relaxed) / 1000.0 / (double) st_windows_);
+        if (phase_) {   // STRATA_LOOKAHEAD_PHASE=1 (spec-gpu-lookahead-m2, study items 1-3): what the
+                        // predictor thread's time is made of.  The gpu spans are the predictor's own
+                        // events (gpu execution and PCIe), the wait/pinned/copyout spans are the
+                        // predictor thread blocked or copying, the cpu spans are its own work.
+            LookaheadGpu* lg = la_gpu_.load(std::memory_order_relaxed);
+            const double w = (double) st_windows_;
+            std::fprintf(stderr, " gpu ms/window: pinned %.3f, h2d-submit %.3f, gemv %.3f, topk-gpu %.3f, event-wait %.3f, d2h %.3f, copyout %.3f;",
+                         lg ? (double) lg->us_pinned() / 1000.0 / w : 0.0,
+                         lg ? (double) lg->us_h2d() / 1000.0 / w : 0.0,
+                         lg ? (double) lg->us_gemv() / 1000.0 / w : 0.0,
+                         lg ? (double) lg->us_topk_gpu() / 1000.0 / w : 0.0,
+                         lg ? (double) lg->us_wait() / 1000.0 / w : 0.0,
+                         lg ? (double) lg->us_d2h() / 1000.0 / w : 0.0,
+                         lg ? (double) lg->us_copyout() / 1000.0 / w : 0.0);
+            std::fprintf(stderr, " cpu ms/window: dot %.3f, top-k %.2f, votes %.3f, warm %.3f; queue max-depth %d, oldest-age %.3f ms, refused %lld;",
+                         (double) ph_dot_us_.load(std::memory_order_relaxed) / 1000.0 / w,
+                         (double) ph_topk_us_.load(std::memory_order_relaxed) / 1000.0 / w,
+                         (double) ph_votes_us_.load(std::memory_order_relaxed) / 1000.0 / w,
+                         (double) ph_warm_us_.load(std::memory_order_relaxed) / 1000.0 / w,
+                         q_depth_max_,
+                         (double) q_age_us_.load(std::memory_order_relaxed) / 1000.0 / w,
+                         (long long) dropped_.load(std::memory_order_relaxed));
+        }
         static const int add[3] = {0, 4, 10};
         for (int s = 0; s < 3; ++s)
             std::fprintf(stderr, " k=%d: recall %.3f precision %.3f (%.2f predicted/layer);", k_ + add[s],
@@ -2352,19 +2911,537 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
                          st_vpred_[s] ? (double) st_vhit_[s] / (double) st_vpred_[s] : 0.0,
                          st_pch_ ? (double) st_pcov_[s] / (double) st_pch_ : 0.0,
                          scored ? (double) st_pch_ / (double) scored : 0.0);
+        // v100opt latiming: the l+1 timing slot (last index) is printed by its own line below, so this
+        // horizon loop covers the real horizons only.  Default OFF: hcount_ empty -> zero iterations.
+        // v100opt lahorizons. Exact counters only.
+        const int n_hprint = (int) hcount_.size() - (ht_slot_ >= 0 ? 1 : 0);
+        for (int hi = 0; hi < n_hprint; ++hi) {
+            const auto& c = hcount_[(size_t) hi];
+            const uint64_t sub = c.submitted.load(), jobd = c.jobdrop.load(), col = c.collected.load();
+            const uint64_t bt = c.before_target.load(), stale = c.stale_at_publish.load(), late = c.late.load();
+            const uint64_t need = c.recall_actual.load(), hit = c.recall_hit.load(), seen = c.score_seen.load();
+            std::fprintf(stderr, " horizon l+%d: submitted %llu job-drops %llu collected %llu | before-target %llu stale-at-publish %llu late %llu | lag-layers avg %.2f max %llu | top32 non-resident recall %.3f (%llu/%llu) full-cover %llu/%llu\n",
+                         horizons_[(size_t) hi],
+                         (unsigned long long) sub, (unsigned long long) jobd, (unsigned long long) col,
+                         (unsigned long long) bt, (unsigned long long) stale, (unsigned long long) late,
+                         seen ? (double) c.lag_layers_sum.load() / (double) seen : 0.0,
+                         (unsigned long long) c.lag_layers_max.load(),
+                         need ? (double) hit / (double) need : 0.0,
+                         (unsigned long long) hit, (unsigned long long) need,
+                         (unsigned long long) c.full_cover.load(), (unsigned long long) seen);
+        }
+        // v100opt latiming (STRATA_LOOKAHEAD_TIMING=1, default OFF: ht_slot_ < 0, no line).  The normal
+        // l+1 publication vs its target layer: before-target / stale / late, the exact wall submit->publish
+        // distribution, and the top-32 non-resident recall preserved from the existing reference.
+        if (ht_slot_ >= 0 && (size_t) ht_slot_ < hcount_.size()) {
+            const auto& c = hcount_[(size_t) ht_slot_];
+            const uint64_t col = c.collected.load(), bt = c.before_target.load();
+            const uint64_t nt0 = c.no_target_dispatch.load();
+            const uint64_t stale = c.stale_at_publish.load(), late = c.late.load();
+            const uint64_t need = c.recall_actual.load(), hit = c.recall_hit.load(), seen = c.score_seen.load();
+            const uint64_t wsum = tl_wall_us_sum_.load(), wmax = tl_wall_us_max_.load();
+            std::fprintf(stderr, "\n strata lookahead l+1 timing: collected %llu | before-target %llu "
+                         "(target_clock==0 %llu) stale-at-publish %llu late/dictated %llu | before %.2f%% | "
+                         "clock-lag avg %.2f max %llu | submit->publish us avg %.1f max %llu | "
+                         "buckets[<50,<100,<200,<500,<1ms,<2ms,<5ms,>=5ms] %llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu | "
+                         "top32 non-resident recall %.3f (%llu/%llu of %llu)\n",
+                         (unsigned long long) col,
+                         (unsigned long long) bt, (unsigned long long) nt0,
+                         (unsigned long long) stale, (unsigned long long) late,
+                         col ? 100.0 * (double) bt / (double) col : 0.0,
+                         seen ? (double) c.lag_layers_sum.load() / (double) seen : 0.0,
+                         (unsigned long long) c.lag_layers_max.load(),
+                         col ? (double) wsum / (double) col : 0.0, (unsigned long long) wmax,
+                         (unsigned long long) timing_wall_bucket(0), (unsigned long long) timing_wall_bucket(1),
+                         (unsigned long long) timing_wall_bucket(2), (unsigned long long) timing_wall_bucket(3),
+                         (unsigned long long) timing_wall_bucket(4), (unsigned long long) timing_wall_bucket(5),
+                         (unsigned long long) timing_wall_bucket(6), (unsigned long long) timing_wall_bucket(7),
+                         need ? (double) hit / (double) need : 0.0,
+                         (unsigned long long) hit, (unsigned long long) need, (unsigned long long) seen);
+        }
         std::fprintf(stderr, "\n");
     }
+}
+
+// v100opt lagpu3 (spec-gpu-lookahead-m3): the predictor driven by the GPU async ring.  Same window
+// semantics as run(): depth over layers, the same k_ / k+4 / k+10 stats masks, the same votes, the
+// same warm call, the same host_res filtering - but the GPU wait disappears: submissions return
+// immediately, a slot is consumed only when cudaEventQuery says its event completed, and a slot whose
+// logits are not ready never blocks anything.  The CPU dot is the fallback for ONE request on a real
+// CUDA failure (NotReady is not a failure).  Generation staleness: a collected request whose window
+// moved on (its submit generation is older than the current one and its layer's stamp slot is already
+// taken by a fresher prediction) is not published as an on-time prediction; its prediction still
+// stamps the layer exactly as run() does - the same rule as a late M1 prediction - and is counted as
+// expired.  At quit the ring is drained (the predictor's own stream) before this returns, so the
+// destructor frees the buffers only after every request terminated.
+void RouterLookahead::run_async() {
+    const int nh_h = (int) horizons_.size();    // v100opt lahorizons: 0 default (OFF-neutral)
+    // v100opt latiming: the l+1 slot is appended after the horizon slots, so the array stride is
+    // nh_h + 1 when timing is armed.  With timing off this is exactly horizons_.size().
+    const int nh_la = nh_h + (ht_slot_ >= 0 ? 1 : 0);
+    std::vector<float> logits((size_t) (8 * n_expert_));
+    std::vector<int32_t> order((size_t) n_expert_);
+    std::vector<int64_t> want;
+    std::vector<std::pair<int, int32_t>> fsrank;   // v100opt fsmin: (best rank, expert) candidates for the minimal list
+    // v100opt lagpu3fix: set_gpu() runs AFTER start() in the engine wiring (generate.cpp:6712 start, 6731 set_gpu),
+    // so the GPU pointer is attached after this predictor thread has already started.  Latching it once here and
+    // bailing to run() sent the thread into the synchronous loop, which waits on pending_ - a flag async submit()
+    // never sets.  The thread parked forever, the bounded job queue (LA_JOBQ) filled, and every later submit became
+    // a counted drop (job-drops explode, ring-submits/collected/in-flight stay 0, diag 'async 0').  run() re-reads
+    // la_gpu_ on every iteration; do the same here (re-read before the submit loop below).  async-only: default,
+    // M1/M2 and the default run() path are untouched, and pstamp_ is not modified.
+    LookaheadGpu* lg = la_gpu_.load(std::memory_order_relaxed);
+    // The pending prediction for each in-flight submission, between "submitted" and "collected":
+    // the job's metadata, exactly as the default path's busy_ job carries it.
+    struct InFlight {
+        int64_t layer, nt, sub_ns;
+        const int32_t* host_res;
+        uint64_t sub_gen;
+        std::vector<float> x;      // the rows the dispatch handed: the CPU fallback answers from them
+        bool cpu = false;          // true = a real CUDA failure at submission: the CPU answers this request
+        int horizon = 0;           // v100opt lahorizons: 0 = normal l+1, else the horizon target marker
+        uint64_t sub_clock = 0;    // layer-clock reading at hand-off (verdict only)
+    };
+    std::deque<InFlight> inflight;
+    bool quit = false;
+    if (diag_n_ != 0) diag_async_on_.store(1, std::memory_order_relaxed);   // lagpu3d: this loop is the predictor
+    while (!quit) {
+        // 1. take every queued job and submit it to the ring (no GPU work is ever awaited here).
+        std::deque<InFlight> pend;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait(lk, [&] { return quit_ || jq_n > 0 || !inflight.empty(); });
+            quit = quit_;
+            // Take the queued jobs out under mu_ and RELEASE it before touching the GPU ring: a
+            // dispatch submit() never waits on the predictor's GPU work (same lock discipline as the
+            // default path, which also hands over and leaves mu_ free while the predictor computes).
+            while (jq_n > 0) {
+                Job& j = jobs_[jq_head];
+                InFlight f{ j.layer, j.nt, j.sub_ns, j.host_res, j.sub_gen, std::vector<float>(), false };
+                f.x.swap(j.x);                                          // the predictor owns the rows now
+                f.horizon = j.horizon;                                  // v100opt lahorizons
+                f.sub_clock = j.sub_clock;                              // layer-clock at hand-off
+                pend.push_back(std::move(f));
+                jq_head = (jq_head + 1) % LA_JOBQ; --jq_n;
+            }
+        }
+        // v100opt lagpu3fix: re-read the GPU pointer every submit round, exactly as run() re-reads la_gpu_ at
+        // its top each iteration.  set_gpu() lands after start(), so a pointer latched once at entry stayed null.
+        lg = la_gpu_.load(std::memory_order_relaxed);
+        for (InFlight& f : pend) {
+            std::string gerr;
+            const int64_t t0 = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (f.sub_ns > 0 && t0 - f.sub_ns > 0) q_age_us_.fetch_add((t0 - f.sub_ns) / 1000, std::memory_order_relaxed);
+            if (lg == nullptr) {
+                // the ring is not attached yet (set_gpu() ran after start()): answer this request on the CPU,
+                // in submission order, exactly like run()'s CPU dot.  The bounded queue is consumed, so a fresh
+                // submit is never a counted drop and LA_JOBQ never saturates.  Counted as a fallback, not a GPU win.
+                f.cpu = true;
+                inflight.push_back(std::move(f));
+                gpu_fb_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            const bool sent = lg->submit_async((int) f.layer, f.x.data(), (int) f.nt, gerr);
+            if (sent) {
+                inflight.push_back(std::move(f));
+                gpu_pred_.fetch_add(1, std::memory_order_relaxed);   // the prediction was handed to the GPU
+                if (diag_n_ != 0) diag_sub_.fetch_add(1, std::memory_order_relaxed);   // lagpu3d
+            } else if (!gerr.empty()) {
+                // a real CUDA failure at submission (not the full ring): this prediction falls back
+                // to the CPU exactly as run()'s contract - and it keeps its place in the order
+                f.cpu = true;
+                inflight.push_back(std::move(f));
+                gpu_fb_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                // the ring was full: a counted drop (LookaheadGpu counted it in ring_drops; the
+                // predictor counts the skipped prediction too).  No CPU fallback: the dispatch's
+                // routing is unaffected, exactly like a busy_ skip in the default path.
+                skipped_.fetch_add(1, std::memory_order_relaxed);
+                if (phase_) dropped_.fetch_add(1, std::memory_order_relaxed);
+                if (diag_n_ != 0) diag_ringdrop_.fetch_add(1, std::memory_order_relaxed);   // lagpu3d
+            }
+        }
+        // 2. consume every COLLECTABLE submission, in submission order.  A not-ready head does not
+        // block: nothing is read, nothing is waited for, and the loop simply does less this round.
+        // The ring's in-flight count is the queue; it can only drain as events land.
+        if (!inflight.empty()) {
+            // run()'s CPU dot chain (the fallback contract), on the rows THIS request carries.
+            auto cpu_dot = [&](const InFlight& q) {
+                if (strata::kernels::cpu::cpu_avx2_ok()) {
+                    strata::kernels::cpu::bf16_rows_dot_multi(routers_[(size_t) q.layer].data(), (int) n_expert_, (int) n_embd_,
+                                                               q.x.data(), (int) q.nt, logits.data());
+                } else if (strata::kernels::cpu::cpu_avx1_ok()) {
+                    strata::kernels::cpu::bf16_rows_dot_multi_avx1(routers_[(size_t) q.layer].data(), (int) n_expert_,
+                                                                   (int) n_embd_, q.x.data(), (int) q.nt, logits.data());
+                } else {
+                    const uint16_t* rw = routers_[(size_t) q.layer].data();
+                    for (int64_t r = 0; r < n_expert_; ++r) {
+                        const uint16_t* wr = rw + (size_t) r * (size_t) n_embd_;
+                        for (int64_t t = 0; t < q.nt; ++t) {
+                            const float* xr = q.x.data() + (size_t) t * (size_t) n_embd_;
+                            float acc = 0.0f;
+                            for (int64_t c = 0; c < n_embd_; ++c) {
+                                const uint32_t bits = (uint32_t) wr[c] << 16;
+                                float wf;
+                                std::memcpy(&wf, &bits, sizeof wf);
+                                acc += wf * xr[c];
+                            }
+                            logits[(size_t) t * (size_t) n_expert_ + (size_t) r] = acc;
+                        }
+                    }
+                }
+            };
+            // Drain every COLLECTABLE submission this round, in submission order.  Events on the
+            // predictor's own stream complete in submission order (FIFO), so once the head is ready its
+            // logits are consumed immediately: the predictor keeps pace with the dispatch instead of
+            // collecting one prediction per outer iteration (which made every prediction land one or
+            // more windows too late to pass stats_score's stamp gate).  A head that is not ready ends
+            // the drain; nothing is read, nothing is waited for, no slot is freed early.
+            while (!inflight.empty()) {
+                bool have = false;
+                if (inflight.front().cpu) {
+                    // a request whose submission hit a real CUDA error: the CPU answers it, in submission
+                    // order.  No ring slot was ever taken, so the ring head still matches the front GPU one.
+                    cpu_dot(inflight.front());
+                    have = true;
+                } else {
+                    std::string gerr;
+                    int layer = -1, nt = 0;
+                    const int rc = lg->collect_ready(layer, logits.data(), nt, gerr);
+                    if (rc == LookaheadGpu::LA_COLLECT_OK) {
+                        // the oldest GPU submission's logits are in `logits` (its nt rows)
+                        have = true;
+                        async_collected_.fetch_add(1, std::memory_order_relaxed);
+                        if (diag_n_ != 0) diag_col_.fetch_add(1, std::memory_order_relaxed);   // lagpu3d: a slot whose logits were copied out
+                    } else if (rc == LookaheadGpu::LA_COLLECT_FAIL) {
+                        // a genuine CUDA error on this slot: the CPU answers this prediction, unchanged
+                        cpu_dot(inflight.front());
+                        gpu_fb_.fetch_add(1, std::memory_order_relaxed);
+                        have = true;
+                    }
+                    // LA_COLLECT_NOT_READY: nothing was read, nothing waited for, nothing was freed
+                }
+                if (!have) break;   // head not ready: stop the drain, the probe below waits (mu_ free)
+                InFlight f = std::move(inflight.front()); inflight.pop_front();
+                const auto t0 = std::chrono::steady_clock::now();
+                // staleness vs the dispatch's window generation
+                const uint64_t g_now = gen_.load(std::memory_order_relaxed);
+                if (f.sub_gen + 1 != g_now + 1 && pstamp_ != nullptr &&
+                    pstamp_[(size_t) f.layer].load(std::memory_order_acquire) > f.sub_gen) {
+                    // a fresher prediction already stamped this layer: this request is late.  It still
+                    // warms (warm help costs nothing and is the same help run() gives), but it is
+                    // counted as expired, never as an on-time prediction.
+                    async_expired_.fetch_add(1, std::memory_order_relaxed);
+                    if (diag_n_ != 0) diag_exp_.fetch_add(1, std::memory_order_relaxed);   // lagpu3d: collected after its window moved on
+                }
+                const int64_t layer0 = f.layer;
+                const int kmax = stats_on_ ? (int) std::min<int64_t>(k_ + 10, n_expert_) : k_;
+                const int ks[3] = {k_, (int) std::min<int64_t>(k_ + 4, n_expert_), kmax};
+                std::vector<uint64_t> sm;
+                if (stats_on_) sm.assign((size_t) (3 * words_), 0);
+                const int32_t* host_res = f.host_res;
+                const int nt = (int) f.nt;         // the rows THIS request carries
+                fsrank.clear();   // v100opt fsmin
+                for (int64_t t = 0; t < nt; ++t) {
+                    const float* lt = logits.data() + (size_t) t * n_expert_;
+                    for (int64_t e = 0; e < n_expert_; ++e) order[(size_t) e] = (int32_t) e;
+                    std::partial_sort(order.begin(), order.begin() + kmax, order.end(),
+                                      [&](int32_t a, int32_t b) { return lt[(size_t) a] > lt[(size_t) b]; });
+                    for (int j = 0; j < kmax; ++j) {
+                        const int64_t e = order[(size_t) j];
+                        if (host_res != nullptr && host_res[(size_t) (layer0 * n_expert_ + e)] >= 0) continue;   // on the GPU
+                        if (j < k_ && std::find(want.begin(), want.end(), e) == want.end()) want.push_back(e);
+                        if (fs_min_on_ && j < fs_min_ranks_) {   // v100opt fsmin: smallest rank per candidate
+                            bool seen = false;
+                            for (auto& kv : fsrank) if (kv.second == (int32_t) e) { if ((int) j < kv.first) kv.first = (int) j; seen = true; break; }
+                            if (!seen) fsrank.push_back(std::make_pair((int) j, (int32_t) e));
+                        }
+                        if (stats_on_)
+                            for (int s = 0; s < 3; ++s)
+                                if (j < ks[s]) sm[(size_t) (s * words_ + (e >> 6))] |= 1ull << (e & 63);
+                    }
+                }
+                if (stats_on_) {
+                    std::vector<std::pair<int, int32_t>> votes;
+                    for (int64_t t = 0; t < nt; ++t) {
+                        const float* lt = logits.data() + (size_t) t * n_expert_;
+                        for (int64_t e = 0; e < n_expert_; ++e) order[(size_t) e] = (int32_t) e;
+                        std::partial_sort(order.begin(), order.begin() + k_, order.end(),
+                                          [&](int32_t a, int32_t b) { return lt[(size_t) a] > lt[(size_t) b]; });
+                        for (int j = 0; j < k_; ++j) {
+                            const int32_t e = order[(size_t) j];
+                            if (host_res != nullptr && host_res[(size_t) (layer0 * n_expert_ + e)] >= 0) continue;
+                            auto it = std::find_if(votes.begin(), votes.end(), [&](const auto& v) { return v.second == e; });
+                            if (it == votes.end()) votes.emplace_back(64 - j, e);
+                            else it->first += 64 - j;
+                        }
+                    }
+                    std::sort(votes.begin(), votes.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                    // v100opt lahorizons: the l+1 reference masks/stamps belong to the NORMAL job only.  A
+                    // horizon job (f.horizon > 0, layer0 = target L+H) must NOT relabel its prediction as this
+                    // layer's l+1 prediction - that would corrupt the recall reference stats_score scores.
+                    // Horizon jobs write only the separate hmask_/hp_* arrays (the block just below).  Default
+                    // OFF: f.horizon is always 0 (submit tags the single l+1 job 0), so the guard is inert and
+                    // the path is byte-identical to bin-lagpu3.
+                    if (f.horizon == 0) {
+                    for (int i = 0; i < kVoteN; ++i)
+                        pvote_[(size_t) (layer0 * kVoteN + i)].store(i < (int) votes.size() ? votes[(size_t) i].second + 1 : 0,
+                                                                    std::memory_order_relaxed);
+                    for (int64_t i = 0; i < 3 * words_; ++i)
+                        pmask_[(size_t) (layer0 * 3 * words_ + i)].store(sm[(size_t) i], std::memory_order_relaxed);
+                    // stamp exactly as run() does (unconditional `sgen+1`): run() never guards it, and
+                    // stats_score needs pstamp_[layer] == gen_+1.  The old `<=` guard let a late drain
+                    // leave the layer stamped with a stale value or not at all, which is what zeroed the
+                    // per-window stats here.  Drain-in-order means the newest submission for a layer is
+                    // the last one collected, so this store matches run()'s in-time stamp.
+                    pstamp_[(size_t) layer0].store(f.sub_gen + 1, std::memory_order_release);
+                    } else {
+                        // a horizon job stamps only its horizon slot (hp_verdict_/hp_*clock_/hmask_) below; it
+                        // is excluded from prediction-before-target and never writes the l+1 reference.
+                    }
+                    // stamp exactly as run() does (unconditional `sgen+1`): run() never guards it, and
+                    // stats_score needs pstamp_[layer] == gen_+1.  The old `<=` guard let a late drain
+                    // leave the layer stamped with a stale value or not at all, which is what zeroed the
+                    // per-window stats here.  Drain-in-order means the newest submission for a layer is
+                    // the last one collected, so this store matches run()'s in-time stamp.
+                    // v100opt lahorizons (default OFF: nh_la==0 and hmask_==nullptr, so this whole block is
+                    // never entered and run_async() is exactly bin-lagpu3).  For a horizon job record, AT
+                    // PUBLISH TIME, the target layer's top-32 predicted NON-RESIDENT experts (union over its
+                    // nt rows), the publication clock la_clock_tick_, and the verdict vs whether the target
+                    // was already dispatched (la_clock_get(target)).  'before-target' = prediction ready while
+                    // the card had not reached the target.  Measurement only: warm/votes/pmask_/pstamp_ and
+                    // routing are untouched; nothing here gates a prediction or contacts Foresight.
+                    if (f.horizon > 0 && nh_la > 0 && hmask_ != nullptr) {
+                        int hi = -1;
+                        for (int i = 0; i < nh_h; ++i) if (horizons_[(size_t) i] == f.horizon) { hi = i; break; }
+                        if (hi >= 0) {
+                            const int64_t hcell = layer0 * nh_la + hi;
+                            std::vector<uint64_t> hrec((size_t) hwords_, 0);
+                            const int htop = std::min<int>(LA_HORIZON_TOP, (int) n_expert_);
+                            for (int64_t t = 0; t < nt; ++t) {
+                                const float* lt = logits.data() + (size_t) t * n_expert_;
+                                for (int64_t e = 0; e < n_expert_; ++e) order[(size_t) e] = (int32_t) e;
+                                std::partial_sort(order.begin(), order.begin() + htop, order.end(),
+                                                  [&](int32_t a, int32_t b) { return lt[(size_t) a] > lt[(size_t) b]; });
+                                for (int j = 0; j < htop; ++j) {
+                                    const int64_t e = order[(size_t) j];
+                                    if (host_res != nullptr && host_res[(size_t) (layer0 * n_expert_ + e)] >= 0) continue;
+                                    hrec[(size_t) (e >> 6)] |= 1ull << (e & 63);
+                                }
+                            }
+                            const uint64_t pub_clock = la_clock_tick_;
+                            const uint64_t tgt_clock = la_clock_get(layer0);
+                            const int verdict = classify_publish(f.sub_clock, pub_clock, tgt_clock);
+                            for (int64_t w = 0; w < hwords_; ++w)
+                                hmask_[(size_t) ((layer0 * nh_la + hi) * hwords_ + w)]
+                                    .store(hrec[(size_t) w], std::memory_order_relaxed);
+                            hp_pubclock_[(size_t) hcell].store(pub_clock, std::memory_order_relaxed);
+                            hp_subclock_[(size_t) hcell].store(f.sub_clock, std::memory_order_relaxed);
+                            hp_verdict_[(size_t) hcell].store(verdict, std::memory_order_relaxed);
+                            hcount_[(size_t) hi].collected.fetch_add(1, std::memory_order_relaxed);
+                            // Spec criterion #2 (prediction-before-target): at publish the card had not reached
+                            // the target (target_clock == 0, or pub_clock <= target_clock).  Both NO_TARGET and
+                            // BEFORE_TARGET satisfy it, so both bump before_target; no_target_dispatch stays a
+                            // diagnostic subcounter.  Invariant: before_target + stale_at_publish + late == collected.
+                            if (verdict == LA_VER_BEFORE_TARGET) {
+                                hcount_[(size_t) hi].before_target.fetch_add(1, std::memory_order_relaxed);
+                            } else if (verdict == LA_VER_NO_TARGET_DISPATCH) {
+                                hcount_[(size_t) hi].before_target.fetch_add(1, std::memory_order_relaxed);
+                                hcount_[(size_t) hi].no_target_dispatch.fetch_add(1, std::memory_order_relaxed);
+                            } else if (verdict == LA_VER_STALE_AT_PUBLISH) {
+                                hcount_[(size_t) hi].stale_at_publish.fetch_add(1, std::memory_order_relaxed);
+                            } else {
+                                hcount_[(size_t) hi].late.fetch_add(1, std::memory_order_relaxed);
+                            }
+                            if (tgt_clock > 0 && pub_clock > f.sub_clock) {
+                                const uint64_t d = pub_clock - f.sub_clock;
+                                hcount_[(size_t) hi].pub_us_sum.fetch_add(d, std::memory_order_relaxed);
+                                uint64_t mx = hcount_[(size_t) hi].pub_us_max.load(std::memory_order_relaxed);
+                                while (d > mx && !hcount_[(size_t) hi].pub_us_max.compare_exchange_weak(mx, d)) {}
+                            }
+                            if (tgt_clock > 0 && tgt_clock > f.sub_clock) {
+                                const uint64_t lag = tgt_clock - f.sub_clock;
+                                hcount_[(size_t) hi].lag_layers_sum.fetch_add(lag, std::memory_order_relaxed);
+                                uint64_t mx = hcount_[(size_t) hi].lag_layers_max.load(std::memory_order_relaxed);
+                                while (lag > mx && !hcount_[(size_t) hi].lag_layers_max.compare_exchange_weak(mx, lag)) {}
+                            }
+                        }
+                    }
+                    // v100opt latiming (spec-lookahead-l1-timing, STRATA_LOOKAHEAD_TIMING=1, default OFF):
+                    // the NORMAL l+1 prediction of this very job (f.horizon == 0, and layer0 IS its target
+                    // layer L+1).  No horizon job was ever enqueued: this classifies the single request
+                    // submit() already handed in, at publish time, against the layer clock.  Measurement
+                    // only - warm, votes, pmask_/pstamp_ and routing are untouched.
+                    if (timing_ && f.horizon == 0 && ht_slot_ >= 0 && hmask_ != nullptr &&
+                        (size_t) ht_slot_ < hcount_.size()) {
+                        const int hi_t = ht_slot_;
+                        const int64_t hcell = layer0 * nh_la + hi_t;
+                        std::vector<uint64_t> hrec((size_t) hwords_, 0);
+                        const int htop = std::min<int>(LA_HORIZON_TOP, (int) n_expert_);
+                        for (int64_t t = 0; t < nt; ++t) {
+                            const float* lt = logits.data() + (size_t) t * n_expert_;
+                            for (int64_t e = 0; e < n_expert_; ++e) order[(size_t) e] = (int32_t) e;
+                            std::partial_sort(order.begin(), order.begin() + htop, order.end(),
+                                              [&](int32_t a, int32_t b) { return lt[(size_t) a] > lt[(size_t) b]; });
+                            for (int j = 0; j < htop; ++j) {
+                                const int64_t e = order[(size_t) j];
+                                if (host_res != nullptr && host_res[(size_t) (layer0 * n_expert_ + e)] >= 0) continue;
+                                hrec[(size_t) (e >> 6)] |= 1ull << (e & 63);
+                            }
+                        }
+                        const uint64_t pub_clock = la_clock_tick_;
+                        const uint64_t tgt_clock = la_clock_get(layer0);
+                        const int verdict = classify_publish(f.sub_clock, pub_clock, tgt_clock);
+                        for (int64_t w = 0; w < hwords_; ++w)
+                            hmask_[(size_t) (hcell * hwords_ + w)].store(hrec[(size_t) w], std::memory_order_relaxed);
+                        hp_pubclock_[(size_t) hcell].store(pub_clock, std::memory_order_relaxed);
+                        hp_subclock_[(size_t) hcell].store(f.sub_clock, std::memory_order_relaxed);
+                        hp_verdict_[(size_t) hcell].store(verdict, std::memory_order_relaxed);
+                        auto& tc = hcount_[(size_t) hi_t];
+                        tc.collected.fetch_add(1, std::memory_order_relaxed);
+                        // Same criterion as the horizon path: NO_TARGET and BEFORE_TARGET both mean "the card
+                        // had not reached the target at publish"; no_target_dispatch stays the sub-counter
+                        // that separates target_clock == 0 from an explicit before-target.
+                        if (verdict == LA_VER_BEFORE_TARGET) {
+                            tc.before_target.fetch_add(1, std::memory_order_relaxed);
+                        } else if (verdict == LA_VER_NO_TARGET_DISPATCH) {
+                            tc.before_target.fetch_add(1, std::memory_order_relaxed);
+                            tc.no_target_dispatch.fetch_add(1, std::memory_order_relaxed);
+                        } else if (verdict == LA_VER_STALE_AT_PUBLISH) {
+                            tc.stale_at_publish.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            tc.late.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        if (tgt_clock > 0 && pub_clock > f.sub_clock) {
+                            const uint64_t d = pub_clock - f.sub_clock;
+                            tc.pub_us_sum.fetch_add(d, std::memory_order_relaxed);
+                            uint64_t mx = tc.pub_us_max.load(std::memory_order_relaxed);
+                            while (d > mx && !tc.pub_us_max.compare_exchange_weak(mx, d)) {}
+                        }
+                        if (tgt_clock > 0 && tgt_clock > f.sub_clock) {
+                            const uint64_t lag = tgt_clock - f.sub_clock;
+                            tc.lag_layers_sum.fetch_add(lag, std::memory_order_relaxed);
+                            uint64_t mx = tc.lag_layers_max.load(std::memory_order_relaxed);
+                            while (lag > mx && !tc.lag_layers_max.compare_exchange_weak(mx, lag)) {}
+                        }
+                        // Exact submit->publish WALL time (steady_clock reading recorded by submit()).  The
+                        // diag submit->stamp average is not a criterion and is not used; this keeps the exact
+                        // per-publication delta, its sum/max and an 8-bucket distribution in microseconds.
+                        if (f.sub_ns > 0) {
+                            const int64_t now_ns = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                       std::chrono::steady_clock::now().time_since_epoch()).count();
+                            if (now_ns > f.sub_ns) {
+                                const uint64_t us = (uint64_t) ((now_ns - f.sub_ns) / 1000);
+                                tl_wall_us_sum_.fetch_add(us, std::memory_order_relaxed);
+                                uint64_t mxw = tl_wall_us_max_.load(std::memory_order_relaxed);
+                                while (us > mxw && !tl_wall_us_max_.compare_exchange_weak(mxw, us)) {}
+                                const int b = us < 50 ? 0 : us < 100 ? 1 : us < 200 ? 2 : us < 500 ? 3
+                                            : us < 1000 ? 4 : us < 2000 ? 5 : us < 5000 ? 6 : 7;
+                                tl_wall_bucket_[b].fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                    }
+
+                    // lagpu3d (measurement only): how long after the dispatch handed this job in its stamp
+                    // appeared.  The gate stats_score applies is the exact equality pstamp_[layer] == gen_ + 1,
+                    // so a stamp that lands after the dispatch already visited this layer can never be scored
+                    // again - not now, not later.  The delay is therefore the thing to measure.
+                    if (diag_n_ != 0) {
+                        const int64_t now_ns = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  std::chrono::steady_clock::now().time_since_epoch()).count();
+                        const int64_t lat_us = (f.sub_ns > 0 && now_ns > f.sub_ns) ? (now_ns - f.sub_ns) / 1000 : 0;
+                        diag_pub_n_.fetch_add(1, std::memory_order_relaxed);
+                        diag_pub_us_sum_.fetch_add(lat_us, std::memory_order_relaxed);
+                        int64_t mx = diag_pub_us_max_.load(std::memory_order_relaxed);
+                        while (lat_us > mx && !diag_pub_us_max_.compare_exchange_weak(mx, lat_us)) {}
+                        diag_subgen_.store(f.sub_gen, std::memory_order_relaxed);
+                        diag_pub_layer_.store(layer0, std::memory_order_relaxed);
+                    }
+                }
+                src_->warm(layer0, want.data(), (int64_t) want.size());
+                // v100opt fsm3 (M3 -> Foresight): publish THIS prediction's `want` ids to the swap space, over
+                // exactly the same list run() publishes (`fs != nullptr && dj == 0`, i.e. the per-token top k_,
+                // deduped, host_res-filtered - no top-k or routing change, no blind 32-id blast).  The gate:
+                //   * run_async only runs when M3 GPU async is on (set_gpu_async, generate.cpp's la_async_on);
+                //   * fs_predict_ is set only from generate.cpp's fs_ahead (STRATA_FS_SLOTS > 0 AND
+                //     STRATA_FS_AHEAD != 0);
+                //   * fs_ != nullptr only when a swap exists - beside the GPU predictor that requires
+                //     STRATA_FS_WITH_GPU_LOOKAHEAD=1 (the lagpu refusal is untouched).
+                // Stats-only (no swap), ahead=0, or M3 off: the condition below is never true and the loop is
+                // exactly bin-fsm3's.  fs_ is read and fs_active_ raised in ONE critical section, so a
+                // set_foresight(nullptr) that already returned cannot be raced by a queued job: after it, every
+                // job still in the queue reads fs_ == null and issues nothing.  mu_ is RELEASED before calling
+                // predict (predict only takes the swap's own lock), so the dispatch's submit() never waits on
+                // the swap, exactly as the default path holds no lock while it computes.
+                if (!want.empty()) {
+                    ForesightSwap* fsx = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        if (fs_predict_ && fs_ != nullptr) { fsx = fs_; ++fs_active_; }
+                    }
+                    if (fsx != nullptr) {
+                        if (fsx->minimal)   // v100opt fsmin: rank-major minimal list, not `want` (warm/stats unchanged)
+                            fs_publish_minimal(fsx, src_, layer0, fsrank, fsx->min_ranks, fsx->min_per_layer);
+                        else
+                            for (const int64_t e : want) fsx->predict(src_, layer0, (int32_t) e);
+                        {
+                            std::lock_guard<std::mutex> lk2(mu_);
+                            --fs_active_;
+                        }
+                    }
+                }
+                predicted_.fetch_add((int64_t) want.size(), std::memory_order_relaxed);
+                want.clear();
+                busy_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(
+                                       std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
+            }
+            if (diag_n_ != 0) diag_inflight_.store((int64_t) inflight.size(), std::memory_order_relaxed);
+            if (!inflight.empty()) {
+                // The head is not ready: probe again after a bounded wait, WITHOUT holding mu_ - the
+                // dispatch's submit() must always return at once.  A fresh submit or a quit wakes this
+                // probe early (both notify probe_cv_).  This interval is the loop's poll period, so it is
+                // also what decides how soon a finished request can be published: a knob now
+                // (STRATA_LOOKAHEAD_PROBE_US, default 2000 = the 2 ms this loop slept before).
+                const auto t_pw0 = std::chrono::steady_clock::now();
+                std::unique_lock<std::mutex> plk(probe_mu_);
+                probe_cv_.wait_for(plk, std::chrono::microseconds(probe_wait_us_), [this] {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    return quit_ || jq_n > 0;
+                });
+                if (diag_n_ != 0) {
+                    const int64_t slept = (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                                             std::chrono::steady_clock::now() - t_pw0).count();
+                    diag_probe_n_.fetch_add(1, std::memory_order_relaxed);
+                    int64_t mx = diag_probe_us_max_.load(std::memory_order_relaxed);
+                    while (slept > mx && !diag_probe_us_max_.compare_exchange_weak(mx, slept)) {}
+                }
+            }
+        }
+    }
+    // quit: drain the ring's remaining work (predictor's own stream) before returning, so the GPU
+    // predictor's destructor runs only after every request terminated.
+    std::string derr;
+    // v100opt lagpu3fix: drain only when a ring was actually attached; a never-attached async predictor
+    // consumed its whole queue on the CPU fallback and has no stream to drain.
+    if (lg != nullptr) (void) lg->drain(derr);
 }
 
 void RouterLookahead::run() {
     std::vector<float> logits((size_t) (8 * n_expert_));
     std::vector<int32_t> order((size_t) n_expert_);
     std::vector<int64_t> want;
+    std::vector<std::pair<int, int32_t>> fsrank;   // v100opt fsmin: (best rank, expert) candidates for the minimal list
+    // v100opt lagpu2 (spec-gpu-lookahead-m2): with STRATA_LOOKAHEAD_GPU_TOPK=1 one prediction answers
+    // kmax ids per token (kmax <= 64, the device kernel's bound) instead of the nt*n_expert logits, and
+    // the two CPU partial_sort passes below are not run.  This buffer is the predictor thread's alone.
+    std::vector<int32_t> gids;
     for (;;) {
         int64_t layer, nt;
         const int32_t* host_res;
         ForesightSwap* fs;
         uint64_t sgen;
+        int64_t sub_ns = 0;
         {
             std::unique_lock<std::mutex> lk(mu_);
             cv_.wait(lk, [&] { return quit_ || pending_; });
@@ -2376,16 +3453,54 @@ void RouterLookahead::run() {
             host_res = host_res_;
             fs = fs_;
             sgen = sub_gen_;
+            sub_ns = sub_ns_;
         }
         const auto t0 = std::chrono::steady_clock::now();
+        // study item 2 (how old is a request): submit() handed this x in at sub_ns, the predictor picked
+        // it up at t0.  The backlog is one pending job plus the running one at most (see submit()), so
+        // the queue depth is 0/1 by construction and its maximum is what queue_depth_max() reports.
+        if (phase_ && sub_ns != 0) {
+            const int64_t age = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    t0.time_since_epoch()).count() - sub_ns;
+            if (age > 0) q_age_us_.fetch_add(age / 1000, std::memory_order_relaxed);
+        }
         const int64_t layer0 = layer;
+        const int kmax = stats_on_ ? (int) std::min<int64_t>(k_ + 10, n_expert_) : k_;
+        LookaheadGpu* lg = la_gpu_.load(std::memory_order_relaxed);
+        // the device top-k answers only when it can serve exactly this window's kmax (the GPU predictor
+        // was configured with it, see generate.cpp); otherwise the M1 path (full logits + CPU sorts).
+        const bool dev_topk = gpu_topk_ && lg != nullptr && lg->topk_on() && gpu_topk_k_ == kmax;
+        if (dev_topk) gids.assign((size_t) (8 * kmax), 0);
+        const int ks[3] = {k_, (int) std::min<int64_t>(k_ + 4, n_expert_), kmax};
         for (int dj = 0; dj < depth_ && layer0 + dj < (int64_t) routers_.size(); ++dj) {
         layer = layer0 + dj;
         want.clear();
+        fsrank.clear();   // v100opt fsmin
         // The router dot is AVX2 (kq_avx2.cpp); a CPU without AVX2 (the experimental older-CPU builds) takes the AVX1
         // one (kq_avx1.cpp) or, without AVX, the same sums in plain C++.  From the Strata_Dirigo fork (rwkeyes): an
         // AVX-only Xeon E5-2687W died here (vpmovzxwd) on its first request.  An estimate only (which experts to
         // prefetch); the order of the additions differs between the three, the output does not depend on it.
+        // v100opt lagpu (STRATA_LOOKAHEAD_GPU=1): the measured bench/lookahead_gpu variant-B GEMV on a dedicated
+        // stream turns layer's router over x_ into logits.  Study item 2: no D2H of the hidden state, x_ is
+        // already the host copy the dispatch handed us.  On success the CPU dot below is skipped (the CPU must
+        // not recompute the routers when the GPU path answered); on any failure this prediction falls back to
+        // the CPU chain unchanged.  la_gpu_ null (the default everywhere) makes gpu_ok false and the CPU path is
+        // byte-identical.  Foresight (fs_, below) is never contacted from the GPU path.
+        // v100opt lagpu2 (STRATA_LOOKAHEAD_GPU_TOPK=1): the same GEMV plus the measured variant-D top-k, and
+        // the ids come back instead of the logits.  A failure here falls back exactly as M1 does: the CPU dot
+        // and the CPU's own partial_sort, unchanged.
+        bool gpu_ok = false;
+        if (lg != nullptr) {
+            std::string gerr;
+            if (dev_topk)
+                gpu_ok = lg->predict_topk((int) layer, x_.data(), (int) nt, kmax, gids.data(), nullptr, gerr);
+            else
+                gpu_ok = lg->predict((int) layer, x_.data(), (int) nt, logits.data(), gerr);
+            if (gpu_ok) gpu_pred_.fetch_add(1, std::memory_order_relaxed);
+            else gpu_fb_.fetch_add(1, std::memory_order_relaxed);
+        }
+        const auto t_dot0 = std::chrono::steady_clock::now();
+        if (!gpu_ok) {   // the whole original CPU dot chain, skipped only when the GPU prediction completed
         if (strata::kernels::cpu::cpu_avx2_ok()) {
             strata::kernels::cpu::bf16_rows_dot_multi(routers_[(size_t) layer].data(), (int) n_expert_, (int) n_embd_,
                                                       x_.data(), (int) nt, logits.data());
@@ -2411,10 +3526,37 @@ void RouterLookahead::run() {
                 }
             }
         }
-        const int kmax = stats_on_ ? (int) std::min<int64_t>(k_ + 10, n_expert_) : k_;
-        const int ks[3] = {k_, (int) std::min<int64_t>(k_ + 4, n_expert_), kmax};
+        }
+        if (phase_) ph_dot_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(
+                                             std::chrono::steady_clock::now() - t_dot0).count(), std::memory_order_relaxed);
         std::vector<uint64_t> sm;
         if (stats_on_) sm.assign((size_t) (3 * words_), 0);
+        const auto t_topk0 = std::chrono::steady_clock::now();
+        if (gpu_ok && dev_topk) {
+            // the ids the device already ranked (value desc, id asc): the warm list and the stat masks read
+            // them directly.  Compatibility contract (spec clause 4): the M1 CPU path is a std::partial_sort
+            // with the comparator `lt[a] > lt[b]` and NO id tie-break, so its list is the device list whenever
+            // the kmax-th boundary carries no equal values; with exact equalities straddling the boundary the
+            // two may permute the tied ids.  On real logits (fp32 sums over 2560 terms) equalities do not
+            // occur; the parity test states the contract and counts any artificial-tie difference.
+            for (int64_t t = 0; t < nt; ++t) {
+                const int32_t* gi = gids.data() + (size_t) (t * kmax);
+                for (int j = 0; j < kmax; ++j) {
+                    const int64_t e = gi[j];
+                    if (e < 0 || e >= n_expert_) continue;   // a device id of -1: nothing to warm (documented)
+                    if (host_res != nullptr && host_res[(size_t) (layer * n_expert_ + e)] >= 0) continue;   // on the GPU
+                    if (j < k_ && std::find(want.begin(), want.end(), e) == want.end()) want.push_back(e);
+                    if (fs_min_on_ && dj == 0 && j < fs_min_ranks_) {   // v100opt fsmin: smallest rank per candidate (tiny find)
+                        bool seen = false;
+                        for (auto& kv : fsrank) if (kv.second == (int32_t) e) { if ((int) j < kv.first) kv.first = (int) j; seen = true; break; }
+                        if (!seen) fsrank.push_back(std::make_pair((int) j, (int32_t) e));
+                    }
+                    if (stats_on_ && dj == 0)
+                        for (int s = 0; s < 3; ++s)
+                            if (j < ks[s]) sm[(size_t) (s * words_ + (e >> 6))] |= 1ull << (e & 63);
+                }
+            }
+        } else {
         for (int64_t t = 0; t < nt; ++t) {
             const float* lt = logits.data() + (size_t) (t * n_expert_);
             for (int64_t e = 0; e < n_expert_; ++e) order[(size_t) e] = (int32_t) e;
@@ -2424,14 +3566,38 @@ void RouterLookahead::run() {
                 const int64_t e = order[(size_t) j];
                 if (host_res != nullptr && host_res[(size_t) (layer * n_expert_ + e)] >= 0) continue;   // on the GPU
                 if (j < k_ && std::find(want.begin(), want.end(), e) == want.end()) want.push_back(e);
+                if (fs_min_on_ && dj == 0 && j < fs_min_ranks_) {   // v100opt fsmin: smallest rank per candidate
+                    bool seen = false;
+                    for (auto& kv : fsrank) if (kv.second == (int32_t) e) { if ((int) j < kv.first) kv.first = (int) j; seen = true; break; }
+                    if (!seen) fsrank.push_back(std::make_pair((int) j, (int32_t) e));
+                }
                 if (stats_on_ && dj == 0)
                     for (int s = 0; s < 3; ++s)
                         if (j < ks[s]) sm[(size_t) (s * words_ + (e >> 6))] |= 1ull << (e & 63);
             }
         }
+        }
+        if (phase_) ph_topk_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(
+                                              std::chrono::steady_clock::now() - t_topk0).count(), std::memory_order_relaxed);
         if (stats_on_ && dj == 0) {
             // votes: how many tokens put each non-resident expert in their top k_
+            const auto t_votes0 = std::chrono::steady_clock::now();
             std::vector<std::pair<int, int32_t>> votes;   // (sum of 64 - rank, expert)
+            if (gpu_ok && dev_topk) {
+                // the same votes from the ids the device already ranked (value desc, id asc): rank j of a
+                // token's list weighs 64 - j exactly as in the CPU branch.  Same tie caveat as above.
+                for (int64_t t = 0; t < nt; ++t) {
+                    const int32_t* gi = gids.data() + (size_t) (t * kmax);
+                    for (int j = 0; j < k_ && j < kmax; ++j) {
+                        const int32_t e = gi[j];
+                        if (e < 0 || e >= n_expert_) continue;
+                        if (host_res != nullptr && host_res[(size_t) (layer * n_expert_ + e)] >= 0) continue;
+                        auto it = std::find_if(votes.begin(), votes.end(), [&](const auto& v) { return v.second == e; });
+                        if (it == votes.end()) votes.emplace_back(64 - j, e);
+                        else it->first += 64 - j;
+                    }
+                }
+            } else {
             for (int64_t t = 0; t < nt; ++t) {
                 const float* lt = logits.data() + (size_t) (t * n_expert_);
                 for (int64_t e = 0; e < n_expert_; ++e) order[(size_t) e] = (int32_t) e;
@@ -2445,6 +3611,7 @@ void RouterLookahead::run() {
                     else it->first += 64 - j;
                 }
             }
+            }
             std::sort(votes.begin(), votes.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
             for (int i = 0; i < kVoteN; ++i)
                 pvote_[(size_t) (layer * kVoteN + i)].store(i < (int) votes.size() ? votes[(size_t) i].second + 1 : 0,
@@ -2452,11 +3619,20 @@ void RouterLookahead::run() {
             for (int64_t i = 0; i < 3 * words_; ++i)
                 pmask_[(size_t) (layer * 3 * words_ + i)].store(sm[(size_t) i], std::memory_order_relaxed);
             pstamp_[(size_t) layer].store(sgen + 1, std::memory_order_release);
+            if (phase_) ph_votes_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(
+                                                  std::chrono::steady_clock::now() - t_votes0).count(), std::memory_order_relaxed);
         }
+        const auto t_warm0 = std::chrono::steady_clock::now();
         src_->warm(layer, want.data(), (int64_t) want.size());
-        if (fs != nullptr && dj == 0)   // the next layer only: a deeper guess is too often wrong to spend a copy on
-            for (const int64_t e : want) fs->predict(src_, layer, (int32_t) e);
+        if (fs != nullptr && dj == 0) {   // the next layer only: a deeper guess is too often wrong to spend a copy on
+            if (fs->minimal)   // v100opt fsmin: publish the rank-major minimal list, not `want` (warm/stats unchanged)
+                fs_publish_minimal(fs, src_, layer, fsrank, fs->min_ranks, fs->min_per_layer);
+            else
+                for (const int64_t e : want) fs->predict(src_, layer, (int32_t) e);
+        }
         predicted_.fetch_add((int64_t) want.size(), std::memory_order_relaxed);
+        if (phase_) ph_warm_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(
+                                             std::chrono::steady_clock::now() - t_warm0).count(), std::memory_order_relaxed);
         }
         busy_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
                            std::memory_order_relaxed);
@@ -3633,6 +4809,46 @@ bool FileExpertSource::pcie_layer(int64_t layer) const {
 
 // ================================ THE ADAPTER ================================
 
+// ================= v100opt tphits (opt-in STRATA_TP_HIT_STATS=1, default OFF, inert) =================
+bool ExpertDispatch::hit_stats_enabled() {
+    static const bool v = [] {
+        const char* s = std::getenv("STRATA_TP_HIT_STATS");
+        const char* p = std::getenv("STRATA_PROF_HIT_STATS");
+        return (s != nullptr && std::atoi(s) != 0) || (p != nullptr && std::atoi(p) != 0);
+    }();
+    return v;
+}
+void ExpertDispatch::enable_hit_stats(int64_t n_layers, int64_t n_expert) {
+    hs_on = hit_stats_enabled();
+    if (!hs_on) return;
+    hs_n_layers = n_layers; hs_n_expert = n_expert;
+    hs_hit.assign((size_t) n_layers, 0); hs_refused.assign((size_t) n_layers, 0);
+    hs_admitted.assign((size_t) n_layers, 0); hs_offload.assign((size_t) n_layers, 0);
+    hs_peer.assign((size_t) n_layers, 0); hs_tail.assign((size_t) n_layers, 0);
+    hs_suppress.assign((size_t) n_layers, 0);
+    hs_mask.assign((size_t) n_layers * (size_t) n_expert, 0);
+    hs_use.assign((size_t) n_layers * (size_t) n_expert, 0);   // v100opt tpprofile: per-(layer,expert) routing count, the measured heat
+    hs_exp_hit.assign((size_t) n_layers * (size_t) n_expert, 0);   // prodprofile: per-(layer,expert) entries served resident from VRAM
+    hs_exp_miss.assign((size_t) n_layers * (size_t) n_expert, 0);  // prodprofile: per-(layer,expert) entries routed with no slot at routing time
+}
+void ExpertDispatch::hs_note(int64_t layer, int64_t expert, int type) {
+    if (!hs_on || layer < 0 || layer >= hs_n_layers || expert < 0 || expert >= hs_n_expert) return;
+    ++hs_use[(size_t) layer * (size_t) hs_n_expert + (size_t) expert];   // v100opt tpprofile: every routing seen for this pair counts once, whatever its kind
+    ++(type == 0 ? hs_exp_hit[(size_t) layer * (size_t) hs_n_expert + (size_t) expert]
+                 : hs_exp_miss[(size_t) layer * (size_t) hs_n_expert + (size_t) expert]);   // prodprofile: per-(layer,expert) hit vs miss
+    switch (type) {
+        case 0: ++hs_hit[layer]; break;
+        case 1: ++hs_refused[layer]; break;
+        case 2: ++hs_admitted[layer]; break;
+        case 3: ++hs_offload[layer]; break;
+        case 4: ++hs_peer[layer]; break;
+        case 5: ++hs_tail[layer]; break;
+        case 6: ++hs_suppress[layer]; break;
+        default: return;
+    }
+    hs_mask[(size_t) layer * (size_t) hs_n_expert + (size_t) expert] |= (uint8_t) (1u << type);
+}
+
 void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,
                           int64_t k, float* out) {
     (void) weights;   // clause 2: `moe_combine` applies it on the device.  Not an oversight.
@@ -3717,12 +4933,14 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
         if (use_hits && (graph_hits ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0
                                     : d.is_hit[(size_t) i] != 0)) {
             if (graph_hits) ++d.cache_hits;
+            if (graph_hits && d.hs_on) d.hs_note(d.layers, e, 0);
             // The GPU owns this row and `hit_out` is zeroed, so the CPU's contribution is zero - but
             // `y_miss` is a REUSED pinned buffer, so the row must be written, not merely skipped.
             std::memset(out + (size_t) i * (size_t) n_embd, 0, (size_t) n_embd * sizeof(float));
             continue;
         }
         if (graph_hits) ++d.cache_refused;   // token graph: a miss (nothing is admitted during a token)
+        if (graph_hits && d.hs_on) d.hs_note(d.layers, e, 1);
 
         bool remote_owns = false;
         for (int r = 0; r < d.remote_count; ++r) remote_owns |= d.remote[r]->owns(i);
@@ -3780,6 +4998,242 @@ int tail_skip_rank() {
 }
 void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
 
+// v100opt tpcpusplit2: partition self-contained multi-token expert jobs so the ones owned by socket 0 are the
+// first `split` entries and the rest follow.  Reordering whole ExpertJobMulti structs cannot change any result:
+// each job carries its own blob pointer, its own per-token act/nact pointers and its own out rows, and the
+// activation is read-only across the batch.  An owner tag < 1 (including a missing/-1 owner) goes to socket 0,
+// so a job is never dropped.  Used by BOTH the serve dispatch and the CPU-only parity bench, so they agree.
+int64_t expert_jobs_split_by_owner(strata::kernels::cpu::ExpertJobMulti* jobs, int64_t njobs,
+                                   int16_t* job_owner) {
+    int64_t lo = 0, hi = njobs;
+    while (lo < hi) {
+        if (job_owner[lo] >= 1) {                 // a socket-1 job sits in the front region: move it to the back
+            std::swap(jobs[(size_t) lo], jobs[(size_t) (hi - 1)]);
+            std::swap(job_owner[(size_t) lo], job_owner[(size_t) (hi - 1)]);
+            --hi;                                  // the slot now at hi-1 holds a socket-1 job: shrink the region.
+                                                 // Without this the swap lands on itself forever (infinite loop) when
+                                                 // the last element is already a socket-1 job.
+        } else {
+            ++lo;                                  // a socket-0 job belongs in the front region: it stays
+        }
+    }
+    return lo;   // jobs [0,lo) are socket 0, [lo,njobs) are socket 1
+}
+
+// ============ v100opt pnpar: the two pool halves at the same time ============
+//
+// The armed split ran node0's jobs, waited for them, then ran node1's: two full barrier cycles per layer, and
+// the socket that finished first sat idle for the whole drain of the other.  The jobs are independent (each
+// carries its own blob pointer, its own read-only activations, and its own output rows - `out` is one row per
+// routed entry and the down kernels write their rows whole), and each ExpertPool owns its scratch, its split
+// buffers and its claim/done atomics, so the two halves may run concurrently with nothing shared between them.
+//
+// The helper is ONE persistent thread per dispatching thread (`static thread_local`), pinned to a CPU of the
+// second pool's node: it publishes pool_b's batch and waits for it, so pool_b's barrier spins and its claim
+// traffic run on a thread of its own socket while the dispatching thread drains pool's half.  The helper does
+// no expert arithmetic itself (pool_b has no host worker in the serve setup); its cost is the pause-spin on
+// pool_b's counters, which is why it shares pool_b's last worker core rather than needing a core of its own.
+// OFF (STRATA_CPU_SPLIT_PAR unset, or d.tp_cpu_split_par false) never touches any of this.
+struct SplitParHelper {
+    alignas(64) std::atomic<uint64_t> work_seq{0};
+    alignas(64) std::atomic<uint64_t> done_seq{0};
+    alignas(64) std::atomic<bool> sleeping{false};
+    std::atomic<bool> quit{false};
+    std::mutex mu;
+    std::condition_variable work_cv;
+    strata::kernels::cpu::ExpertPool* pool = nullptr;
+    const strata::kernels::cpu::NativeFmt* fmt = nullptr;
+    strata::kernels::cpu::ExpertJobMulti* jobs = nullptr;
+    int n = 0;
+    bool native = false;
+    double last_ms = 0.0;
+    uint64_t expected_done = 0;
+    std::thread th;
+
+    static inline void spin_pause() {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+
+    static void pin_to(int cpu) {
+        if (cpu < 0) return;
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(cpu, &set);
+        (void) pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+    }
+
+    /// Pick a spare physical core on pool1's socket (not used by any worker in pool0/pool1) so the helper
+    /// never contends with pool1's last worker core while spinning on pool1's barriers.
+    static int pick_spare_core(const std::vector<int>& p0_cpus, const std::vector<int>& p1_cpus) {
+        if (p1_cpus.empty()) return -1;
+#if defined(__linux__)
+        std::vector<int> allowed;
+        cpu_set_t now;
+        CPU_ZERO(&now);
+        if (sched_getaffinity(0, sizeof now, &now) == 0)
+            for (int c = 0; c < CPU_SETSIZE; ++c)
+                if (CPU_ISSET(c, &now)) allowed.push_back(c);
+        // Include all online CPUs of pool1's package in case the calling host thread is pinned to 1 CPU.
+        if (allowed.size() <= 1) {
+            allowed.clear();
+            const long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+            for (long c = 0; c < ncpu && c < CPU_SETSIZE; ++c) allowed.push_back((int) c);
+        }
+        const auto topo = strata::aux_cpus::read_topology(allowed);
+        long p1_pkg = -1;
+        for (const auto& lc : topo)
+            if (lc.cpu == p1_cpus.front()) { p1_pkg = lc.pkg; break; }
+        if (p1_pkg >= 0) {
+            std::vector<std::pair<long, long>> busy_cores;
+            auto mark_busy = [&](const std::vector<int>& cs) {
+                for (int w : cs)
+                    for (const auto& lc : topo)
+                        if (lc.cpu == w && lc.pkg >= 0 && lc.core >= 0) {
+                            busy_cores.emplace_back(lc.pkg, lc.core);
+                            break;
+                        }
+            };
+            mark_busy(p0_cpus);
+            mark_busy(p1_cpus);
+            for (const auto& lc : topo) {
+                if (lc.pkg != p1_pkg || lc.core < 0) continue;
+                const std::pair<long, long> key{lc.pkg, lc.core};
+                if (std::find(busy_cores.begin(), busy_cores.end(), key) == busy_cores.end())
+                    return lc.cpu;
+            }
+        }
+#else
+        (void) p0_cpus;
+#endif
+        return p1_cpus.back();
+    }
+
+    void ensure(int pin_cpu) {
+        if (th.joinable()) return;
+        th = std::thread([this, pin_cpu] {
+            strata::aux_cpus::note_owned_thread();
+            pin_to(pin_cpu);
+            uint64_t seen = 0;
+            for (;;) {
+                const auto idle_t0 = std::chrono::steady_clock::now();
+                uint32_t spins = 0;
+                while (work_seq.load(std::memory_order_acquire) == seen) {
+                    if (quit.load(std::memory_order_relaxed)) return;
+                    spin_pause();
+                    if ((++spins & 1023u) != 0) continue;
+                    if (std::chrono::steady_clock::now() - idle_t0 < std::chrono::milliseconds(2)) continue;
+                    std::unique_lock<std::mutex> lk(mu);
+                    sleeping.store(true, std::memory_order_seq_cst);
+                    work_cv.wait(lk, [&] {
+                        return work_seq.load(std::memory_order_seq_cst) != seen ||
+                               quit.load(std::memory_order_relaxed);
+                    });
+                    sleeping.store(false, std::memory_order_relaxed);
+                }
+                if (quit.load(std::memory_order_acquire)) return;
+                seen = work_seq.load(std::memory_order_acquire);
+                const auto t0 = std::chrono::steady_clock::now();
+                if (native) pool->run_split_multi_native(*fmt, jobs, n);
+                else pool->run_split_multi(jobs, n);
+                const auto t1 = std::chrono::steady_clock::now();
+                last_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                done_seq.store(seen, std::memory_order_release);
+            }
+        });
+    }
+
+    /// Hand pool_b's half to the helper. Returns immediately: the caller drains its own half meanwhile.
+    void post(strata::kernels::cpu::ExpertPool* pl, const strata::kernels::cpu::NativeFmt& f,
+              strata::kernels::cpu::ExpertJobMulti* j, int nn, bool nat, int pin_cpu) {
+        ensure(pin_cpu);
+        pool = pl; fmt = &f; jobs = j; n = nn; native = nat;
+        expected_done = work_seq.load(std::memory_order_relaxed) + 1;
+        work_seq.store(expected_done, std::memory_order_seq_cst);
+        if (sleeping.load(std::memory_order_seq_cst)) {
+            std::lock_guard<std::mutex> lk(mu);
+            work_cv.notify_one();
+        }
+    }
+
+    /// Waits for the helper's half to finish and takes its measured ms.
+    double join() {
+        while (done_seq.load(std::memory_order_acquire) < expected_done) spin_pause();
+        return last_ms;
+    }
+
+    ~SplitParHelper() {
+        if (th.joinable()) {
+            quit.store(true, std::memory_order_seq_cst);
+            { std::lock_guard<std::mutex> lk(mu); work_cv.notify_all(); }
+            th.join();
+        }
+    }
+};
+
+/// Read once: STRATA_CPU_SPLIT_PAR=1 arms the parallel half of the split (the sequential arm stays the default).
+bool expert_split_par_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_CPU_SPLIT_PAR");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+/// v100opt pnpar: the parallel schedule, exported so the host test (tp_cpu_split_par_test) drives the SAME
+/// code the serve dispatch drives rather than a re-implementation that could drift from it - the rule the
+/// existing tp_cpu_split_dispatch_test already follows for `expert_jobs_split_by_owner`.
+///   1. partition the self-contained jobs by owner (the engine's own helper);
+///   2. hand node 1's half to the persistent helper thread pinned to a spare CPU of pool1's node;
+///   3. drain node 0's half on the CALLING thread;  4. wait for the helper.
+/// Returns false when there is nothing to overlap (one half empty) - the caller then runs its sequential arm.
+/// A job is self-contained (its own blob, read-only activations, its own out rows) and the two pools share
+/// nothing (per-pool scratch, split buffers, claim/done atomics), so overlapping the halves cannot change a
+/// byte; tp_cpu_split_par_test proves that bitwise against the single-pool run, repeatedly.
+bool expert_split_run_parallel(strata::kernels::cpu::ExpertPool* pool0, strata::kernels::cpu::ExpertPool* pool1,
+                               const strata::kernels::cpu::NativeFmt& fmt, bool native,
+                               strata::kernels::cpu::ExpertJobMulti* jobs, int64_t njobs, int64_t n0,
+                               SplitParTiming& t) {
+    t.jobs_node0 = n0;
+    t.jobs_node1 = njobs - n0;
+    t.node0_ms = t.node1_ms = t.await_ms = 0.0;
+    if (pool0 == nullptr || pool1 == nullptr || jobs == nullptr || njobs <= 0) return false;
+    if (n0 <= 0 || njobs - n0 <= 0) return false;   // nothing to overlap: the caller runs the sequential arm
+    static thread_local SplitParHelper par;
+    static thread_local int cached_pin = -2;
+    if (cached_pin == -2) {
+        std::vector<int> p0 = pool0->pinned_cpus(), p1 = pool1->pinned_cpus();
+        if (p0.size() > (size_t) pool0->workers()) p0.resize((size_t) pool0->workers());
+        if (p1.size() > (size_t) pool1->workers()) p1.resize((size_t) pool1->workers());
+        cached_pin = SplitParHelper::pick_spare_core(p0, p1);
+    }
+    par.post(pool1, fmt, jobs + n0, (int) (njobs - n0), native, cached_pin);
+    const auto a0 = std::chrono::steady_clock::now();
+    if (native) pool0->run_split_multi_native(fmt, jobs, (int) n0);
+    else pool0->run_split_multi(jobs, (int) n0);
+    const auto a1 = std::chrono::steady_clock::now();
+    const double b_ms = par.join();
+    const auto a2 = std::chrono::steady_clock::now();
+    t.node0_ms = std::chrono::duration<double, std::milli>(a1 - a0).count();
+    t.node1_ms = b_ms;
+    t.await_ms = std::chrono::duration<double, std::milli>(a2 - a1).count();
+    return true;
+}
+
+void ExpertDispatch::pool_phase_snapshot() {
+    if (pool != nullptr) {
+        double a = 0, b = 0, c = 0;
+        pool->phase_ms(a, b, c);
+        tp_split_barrier_ms[0] = a; tp_split_barrier_ms[1] = b; tp_split_barrier_ms[2] = c;
+    }
+    if (pool_b != nullptr) {
+        double a = 0, b = 0, c = 0;
+        pool_b->phase_ms(a, b, c);
+        tp_split_barrier_ms[3] = a; tp_split_barrier_ms[4] = b; tp_split_barrier_ms[5] = c;
+    }
+}
+
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out) {
     using namespace strata::kernels::cpu;
@@ -3790,12 +5244,124 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         d.fail_layer = d.layers;
         return;
     }
-    if (d.lookahead != nullptr) {
+    const bool phase2 = (d.plan_phase == 2 && d.saved_kind != nullptr);
+    if (d.lookahead != nullptr && !phase2) {
         if (d.lookahead->stats_on()) {
             if (d.layers == 0) d.lookahead->stats_window_start();
             d.lookahead->stats_score(d.layers, ids, n_tok * k, d.host_res, d.pcie_num);
         }
-        d.lookahead->submit(d.layers, x_f, n_tok, d.host_res);   // CS-T: warm layer + 1
+        // v100opt lahorizons: feed the independent per-layer diagnostic clock at the REAL dispatch point
+        // of this layer (monotone per card).  No Foresight, no swap: this is the clock the horizon
+        // before-target/late verdict is measured against.  With horizons off it only bumps a counter that
+        // nothing reads as a decision, so the dispatch path is otherwise unchanged.
+        d.lookahead->dispatch_clock(d.layers);
+        // v100opt laingraph (spec-la-ingraph, default OFF -> d.la is null and nothing happens): classify
+        // this dispatch against the predictions the window graph recorded for l+1 and l+2.  Read-only, never
+        // blocking, before anything else is consulted, so a prediction still in flight on the GPU is simply
+        // counted stale and never waited for.
+        if (d.la != nullptr) d.la->read_at_dispatch(d.layers, (int) n_tok, (int) k);
+        // v100opt lacopy (LA-INGRAPH-COPY, STRATA_LA_COPY=1, default OFF): connect the FRESH l+1 prediction to
+        // anticipated expert copies, through the EXISTING ForesightSwap copy/swap path - no new prediction queue,
+        // no M3 reactivation, no change to the real router or the plan.  At the dispatch point of layer l:
+        //   - read only the l+1 ids that read fresh for THIS window (copy_fresh_ids, host-only, never blocking);
+        //   - ask a copy only for a candidate the target layer does NOT already hold (host_res < 0);
+        //   - at most copy_k() offers per dispatch (admission bound K; the swap keeps its own budget/slots);
+        //   - never wait for a copy and never block the dispatch: the swap's take() is non-blocking as always.
+        // Inert unless d.la->copy_on() (needs INGRAPH on) AND the swap exists (STRATA_FS_SLOTS>0) AND host_res is
+        // known.  OFF (the default) -> copy_on() is false and nothing below runs; byte-identical to bin-laovl.
+        if (d.la != nullptr && d.la->copy_on() && d.fs != nullptr && d.host_res != nullptr) {
+            const int64_t target = d.layers + 1;
+            if (d.la->target_in_range(target)) {
+                int32_t cand[64];
+                bool fresh = false;
+                const int nc = d.la->copy_fresh_ids(d.layers, (int) n_tok, (int) k, cand, d.la->copy_k(), &fresh);
+                int published = 0, resident = 0;
+                for (int i = 0; i < nc && published < d.la->copy_k(); ++i) {
+                    const int32_t e = cand[i];
+                    if (e < 0 || e >= d.n_expert) continue;
+                    if (d.host_res[(size_t) target * (size_t) d.n_expert + (size_t) e] >= 0) { ++resident; continue; }
+                    d.fs->predict(d.src, target, e);   // the swap's minimal predicted-copy path, bounded by K
+                    ++published;
+                }
+                // v100opt lacopyh2: record the offer histogram per TARGET layer (the A/B timing metric: how
+                // many copies each layer now gets, vs the ~60 the racy same-graph read produced).
+                d.la->note_copy_publish_layer(target, published);
+                d.la->note_copy_resident_layer(target, resident);
+            }
+        }
+        // v100opt lapinned (STRATA_LA_PINNED=1, default OFF): a SEPARATE copy arm that validates the fresh l+1
+        // predictions WITHOUT the ForesightSwap frontier.  It reuses the SAME already-read fresh ids (H1 is
+        // enough: the file tier's read-ahead stages a whole layer ahead) and hands them to the file tier's
+        // EXISTING read-ahead path via the public ExpertSource::warm(target, experts, n): warm() -> io_enqueue
+        // -> io_worker -> claim_stage(...,ahead=true) -> a pinned stage buffer (cudaHostAlloc), so the L+1
+        // expert is pre-staged while layer L executes.  It never calls fs->predict, never touches card_at_layer,
+        // and the dispatch never waits (warm is off-thread).  Non-resident only (host_res >= 0 skips); bounded
+        // by the same K (STRATA_LA_COPY_K, 8 then 12).  Byte-identical when off.
+        if (d.la != nullptr && d.la->copy_pinned() && d.src != nullptr && d.host_res != nullptr) {
+            const int64_t target = d.layers + 1;
+            if (d.la->target_in_range(target)) {
+                int32_t cand[64];
+                bool fresh = false;
+                const int nc = d.la->copy_fresh_ids(d.layers, (int) n_tok, (int) k, cand, d.la->copy_k(), &fresh);
+                int64_t warm_ids[64];   // warm() takes const int64_t* experts
+                int m = 0, resident = 0;
+                for (int i = 0; i < nc && m < d.la->copy_k(); ++i) {
+                    const int32_t e = cand[i];
+                    if (e < 0 || e >= d.n_expert) continue;
+                    if (d.host_res[(size_t) target * (size_t) d.n_expert + (size_t) e] >= 0) { ++resident; continue; }
+                    warm_ids[m++] = e;
+                }
+                if (m > 0) d.src->warm(target, warm_ids, (int64_t) m);
+                d.la->note_copy_pinned_layer(target, m);
+                d.la->note_copy_pinned_resident(resident);
+            }
+        }
+        // v100opt lavram (STRATA_LA_VRAM=1, default OFF): the bounded VRAM read-ahead arm, ON TOP OF the pinned
+        // arm.  At layer L's dispatch it reuses the SAME copy_fresh_ids read for target L+1 and, for each fresh
+        // NON-resident id (ExpertCache::slot_of says miss AND has_pending says nothing already in flight),
+        // RESERVES a free VRAM slot and launches the H2D copy on the cache's dedicated stream with an event
+        // (reserve_pending).  residency_ is NOT published yet - only the landing pass at L+1's dispatch (see
+        // expert_hit_run's Launch) publishes it, and only when the copy has already arrived.  A pending expert
+        // is never admitted twice (ExpertCache::admit refuses it).  No free slot, cap reached or any conflict ->
+        // abandoned and counted by the cache.  The blob is handed to note_async_read so a pinned stage buffer
+        // is not recycled under the in-flight copy (#1237's rule).  Bounded by K (STRATA_LA_COPY_K, 8); no
+        // eviction, no LRU in this milestone.  Byte-identical when off.
+        if (d.la != nullptr && d.la->copy_vram() && d.cache != nullptr && d.src != nullptr && d.host_res != nullptr) {
+            d.la->note_copy_vram_enter();   // v100opt lavram-diag: the arm's gate was passed
+            const int64_t target = d.layers + 1;
+            if (d.la->target_in_range(target)) {
+                int32_t cand[64];
+                bool fresh = false;
+                const int nc = d.la->copy_fresh_ids(d.layers, (int) n_tok, (int) k, cand, d.la->copy_k(), &fresh);
+                if (nc == 0) d.la->note_copy_vram_nc0();   // v100opt lavram-diag: no fresh l+1 read this window
+                int offered = 0, resident = 0, nullblob = 0;
+                const int64_t tb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(target);
+                for (int i = 0; i < nc && offered < d.la->copy_k(); ++i) {
+                    const int32_t e = cand[i];
+                    if (e < 0 || e >= d.n_expert) continue;
+                    if (d.cache->slot_of(target, e) != kNotResident) { ++resident; continue; }   // already on the GPU
+                    if (d.cache->has_pending(target, e)) { ++resident; continue; }               // a copy already in flight
+                    const uint8_t* b = d.src->blob(target, e);
+                    if (b == nullptr) { ++nullblob; continue; }   // v100opt lavram-diag: blob() gave no host address
+                    std::string cerr;
+                    const int32_t slot = d.cache->reserve_pending(target, e, b, cerr, tb);
+                    if (slot == kNotResident) continue;   // abandoned: counted by the cache (la_cancelled)
+                    d.src->note_async_read(b, d.cache->la_stream());   // #1237: the stage buffer outlives the copy
+                    ++offered;
+                }
+                d.la->note_copy_vram_offer(offered);
+                d.la->note_copy_vram_resident(resident);
+                d.la->note_copy_vram_nullblob(nullblob);   // v100opt lavram-diag
+            }
+        }
+        // v100opt laingraph (spec-la-ingraph: M3 not asked twice when INGRAPH is on): this window's graph
+        // already ran the routers of l+1 and l+2, so the file-tier predictor is not handed the same dots a
+        // second time.  OFF - the default, d.la null - this submit is exactly the one bin-latiming ran.
+        if (d.la == nullptr || !d.la->on())
+            d.lookahead->submit(d.layers, x_f, n_tok, d.host_res);   // CS-T: warm layer + 1
+
+
+
     }
     if (k < 1 || n_tok * k > kMaxWindowEntries) {
         d.failed = true;
@@ -3809,11 +5375,37 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (native && d.nact_multi.size() < (size_t) MAXT * kNativeActBytes) d.nact_multi.resize((size_t) MAXT * kNativeActBytes);
     if (d.job_of.size() != (size_t) d.n_expert) d.job_of.assign((size_t) d.n_expert, (int16_t) -1);
     if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) (MAXT * k));
+    // v100opt tpcpusplit2: when the socket split is armed, keep a per-job owner tag sized to the job array.
+    // OFF: d.tp_cpu_split is false and job_owner is never read; the resize only grows an unused vector.
+    if (d.tp_cpu_split && d.job_owner.size() < (size_t) (MAXT * k)) d.job_owner.resize((size_t) (MAXT * k));
     static const bool ptrace = std::getenv("STRATA_POOL_TRACE") != nullptr;
     auto pt = [&](const char* what, long long a = -1) {
         if (ptrace) { std::fprintf(stderr, "pool trace: layer %lld %s %lld\n", (long long) d.layers, what, a); std::fflush(stderr); }
     };
     const auto c0 = std::chrono::steady_clock::now();
+    const int64_t n = n_tok * k;
+    int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
+    if (phase2) {
+        std::memcpy(kind, d.saved_kind, (size_t) n * sizeof(int32_t));
+    } else if (d.gpu_plan && n <= kMaxWindowEntries) {
+        // v100opt STRATA_GPU_PLAN=1: GPU built the VRAM plan on-device and encoded ids[i] < 0 as VRAM hit -(e+1)
+        int32_t orig_ids[kMaxWindowEntries];
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t raw = ids[i];
+            if (raw < 0) {
+                orig_ids[i] = -(raw + 1);
+                kind[i] = 0;
+            } else {
+                orig_ids[i] = raw;
+                kind[i] = -1;
+            }
+        }
+        d.src->begin_layer(d.layers, orig_ids, n);
+        if (!d.usage.empty())
+            for (int64_t i = 0; i < n; ++i)
+                if (orig_ids[i] >= 0 && orig_ids[i] < d.n_expert)
+                    d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) orig_ids[i]] += 1.0f;
+    } else {
     pt("begin");
     d.src->begin_layer(d.layers, ids, n_tok * k);
     pt("begun");
@@ -3822,8 +5414,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
-    const int64_t n = n_tok * k;
-    int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
         int nd = 0, nmiss = 0;
@@ -3871,7 +5461,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
         }
         // STRATA_PCIE_BALANCE (opt-in, #1548): the count comes from the measured CPU and GPU costs instead of the share
-        const bool pcie_ok = (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
+        // v100opt STRATA_SKIP_PCIE_GRAPH=1: graph omits waitB + PCIe kernels, so never assign any miss to PCIe
+        static const bool skip_pcie_graph = [] { const char* v = std::getenv("STRATA_SKIP_PCIE_GRAPH"); return v != nullptr && v[0] == '1'; }();
+        const bool pcie_ok = !skip_pcie_graph && (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
         int m = pcie_ok ? d.pcie_model.pick(nmiss, (nmiss * d.pcie_num) >> 8) : 0;
         // STRATA_PCIE_MIN1 (opt-in): the share rounds to 0 for 1-2 misses per layer, so the PCIe lane idles on the typical
         // decode step; with >= 2 misses give it at least one (the last in routing order).  It only flies if its blob is
@@ -3982,15 +5574,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
         }
     }
+    }   // end !phase2
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // the GPU's copy_rows_from_mapped zeroes the rows it computed itself (dec_batch); STRATA_VERIFY_DEVICE_PLAN's
     // copy_or_zero_from_mapped copies every row, so there the host still zeroes them
     static const bool device_plan = [] { const char* v = std::getenv("STRATA_VERIFY_DEVICE_PLAN"); return v != nullptr && std::atoi(v) != 0; }();
-    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);
+    const bool gpu_zeroes_hits = d.gpu_plan || (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);
     bool any_cpu = false;
     for (int64_t i = 0; i < n; ++i)
-        if (kind[i] == -1) { any_cpu = true; break; }   // -2: skipped (STRATA_ROUTE_TAIL_SKIP), no work
-    if (d.dres_check != nullptr && any_cpu) {   // STRATA_ADAPT_CHECKRES
+        if (kind[i] == -1 && !d.tp_no_cpu_share) { any_cpu = true; break; }   // -2: skipped (STRATA_ROUTE_TAIL_SKIP), no work; v100opt tprealcache: a rank without the CPU share has none
+    if (d.dres_check != nullptr && any_cpu && !phase2) {   // STRATA_ADAPT_CHECKRES
         bool published = false;
         for (int64_t i = 0; i < n && !published; ++i)
             published = ids[i] < 0 || ids[i] >= d.n_expert ||
@@ -3998,11 +5591,20 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (!published) ++d.stale_x;
     }
     const auto c1 = std::chrono::steady_clock::now();
+    if (d.plan_phase == 1 && d.saved_kind != nullptr) {
+        const bool need_cpu = any_cpu || d.peer != nullptr || d.remote_count > 0;
+        d.last_any_cpu = need_cpu;
+        if (need_cpu) {
+            std::memcpy(d.saved_kind, kind, (size_t) n * sizeof(int32_t));
+            d.ms_plan += std::chrono::duration<double, std::milli>(c1 - c0).count();
+            return;
+        }
+    }
     if (any_cpu) {
         // #578 --remote-expert-opt: a token whose experts all run on a GPU (CUDA0 or a helper) needs no CPU activation
         const bool ep = d.remote_count > 0 && d.remote[0]->optimized_decode();
         for (int64_t t = 0; t < n_tok; ++t) {
-            if (ep && std::all_of(kind + t * k, kind + (t + 1) * k, [](int32_t v) { return v >= 0; })) continue;
+            if ((ep || d.gpu_plan) && std::all_of(kind + t * k, kind + (t + 1) * k, [](int32_t v) { return v >= 0; })) continue;
             if (native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
                 act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
             else if (native)
@@ -4025,7 +5627,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     for (int64_t t = 0; t < n_tok; ++t)
         for (int64_t j = 0; j < k; ++j) {
             const int64_t i = t * k + j;
-            const int64_t e = ids[i];
+            const int64_t e = (d.gpu_plan && ids[i] < 0) ? (-(int64_t) ids[i] - 1) : (int64_t) ids[i];
             float* row = out + (size_t) i * H;
             if (e < 0 || e >= d.n_expert) {
                 d.failed = true;
@@ -4037,12 +5639,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (kind[i] == -2) {            // STRATA_ROUTE_TAIL_SKIP: a skipped tail expert contributes zero
                 std::memset(row, 0, (size_t) H * sizeof(float));
                 ++d.tail_skipped;
+                if (d.hs_on) d.hs_note(d.layers, e, 5);
                 continue;
             }
             if (kind[i] >= 0) {             // CUDA0, PCIe, or a remote/peer result staged into this row below
                 if (kind[i] == 0) ++d.cache_hits;
                 else ++d.offload_entries;                       // #588: PCIe or another GPU
                 if (kind[i] == 2 && d.peer != nullptr) ++d.peer_entries;
+                if (d.hs_on) d.hs_note(d.layers, e, kind[i] == 0 ? 0 : (kind[i] == 1 ? 3 : 4));
                 // multi-GPU: a direct peer launch is writing this row right now - zeroing it would race it;
                 // dec_batch: copy_rows_from_mapped_kernel already zeroes kind 0/1 rows on the GPU
                 if (!((kind[i] == 2 && d.peer != nullptr && d.peer->launched_direct()) ||
@@ -4050,7 +5654,18 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     std::memset(row, 0, (size_t) H * sizeof(float));
                 continue;
             }
+            if (d.tp_no_cpu_share) {   // v100opt tprealcache: this rank does not own the CPU share. The expert's
+                // resident half was already computed by the grouped launch when the cache holds it; when it does
+                // not, the OTHER rank's CPU pool computes the whole expert and this card's rows stay zero, so the
+                // merged (tp_ring_sum) total holds that expert exactly once. Not a cache refusal: it is the other
+                // card's work, counted separately so a report cannot read it as a miss of this cache.
+                std::memset(row, 0, (size_t) H * sizeof(float));
+                ++d.tp_cpu_suppressed;
+                if (d.hs_on) d.hs_note(d.layers, e, 6);
+                continue;
+            }
             ++d.cache_refused;
+            if (d.hs_on) d.hs_note(d.layers, e, 1);
             int16_t& jo = d.job_of[(size_t) e];
             if (jo < 0) {
                 const uint8_t* b = d.src->blob(d.layers, e);
@@ -4066,6 +5681,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                 nj.blob = b;
                 nj.nt = 0;
+                // v100opt tpcpusplit2: which socket computes this whole expert's miss.  OFF (d.tp_cpu_split
+                // false or no cache) leaves job_owner[jo] unused and the run below takes the single-pool path.
+                if (d.tp_cpu_split && d.cache != nullptr) d.job_owner[(size_t) jo] = (int16_t) d.cache->cpu_owner(d.layers, e);
             }
             ExpertJobMulti& jb = d.jobs_multi[(size_t) jo];
             jb.act[jb.nt] = &d.act_multi[(size_t) t];
@@ -4078,8 +5696,51 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.plan != nullptr) d.plan->cpu_jobs = njobs;
     pt("run", njobs);
     if (njobs > 0) {
-        if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs);
-        else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
+        // v100opt tpcpusplit2 (default OFF): with a second socket-pinned pool and a sized ownership table, split
+        // the miss jobs by owner and compute each part entirely on its owning socket.  Bit-identical to the
+        // single-pool run below (jobs are independent).  OFF takes exactly the original two lines.
+        if (d.tp_cpu_split && d.pool_b != nullptr && !d.job_owner.empty()) {
+            const int64_t n0 = expert_jobs_split_by_owner(d.jobs_multi.data(), njobs, d.job_owner.data());
+            // v100opt tprealcache: count what each socket-pinned pool actually ran, so a NUMA arm can be read as
+            // "both sockets took jobs" instead of inferred.  OFF never reaches this line (tp_cpu_split false).
+            // v100opt pnpar (opt-in STRATA_CPU_SPLIT_PAR=1, default OFF - inert): the two halves run AT THE SAME
+            // TIME.  Same jobs, same partition, same pool calls as the sequential arm below - only the schedule
+            // changes.  Safe because a job is self-contained: its blob and activations are read-only, its out
+            // rows are its own (one row per routed entry, written whole), and the two pools share nothing
+            // (per-pool scratch, split buffers, claim/done atomics).  The helper thread is pinned to a CPU of
+            // pool_b's node, so pool_b's barrier spins live on their own socket.  When only one half has jobs
+            // there is nothing to overlap and the window runs the sequential arm.
+            SplitParTiming pt_p{};
+            if (d.tp_cpu_split_par &&
+                expert_split_run_parallel(d.pool, d.pool_b, lay.fmt[(size_t) d.layers], native,
+                                          d.jobs_multi.data(), njobs, n0, pt_p)) {
+                d.tp_split_compute_ms_node0 += pt_p.node0_ms;
+                d.tp_split_compute_ms_node1 += pt_p.node1_ms;
+                d.tp_split_await_ms += pt_p.await_ms;
+                ++d.tp_split_par_calls;
+            } else {
+                // v100opt pnfix: the split's own wall clock per half (armed split only - OFF never enters here).
+                const auto pn_t0 = std::chrono::steady_clock::now();
+                if (n0 > 0) {
+                    if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), (int) n0);
+                    else d.pool->run_split_multi(d.jobs_multi.data(), (int) n0);
+                }
+                const auto pn_t1 = std::chrono::steady_clock::now();
+                if (njobs - n0 > 0) {
+                    if (native) d.pool_b->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data() + n0, (int) (njobs - n0));
+                    else d.pool_b->run_split_multi(d.jobs_multi.data() + n0, (int) (njobs - n0));
+                }
+                d.tp_split_ms_node0 += std::chrono::duration<double, std::milli>(pn_t1 - pn_t0).count();
+                d.tp_split_ms_node1 += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pn_t1).count();
+            }
+            ++d.tp_split_calls;
+            d.tp_jobs_node0 += n0;
+            d.tp_jobs_node1 += njobs - n0;
+        } else if (native) {
+            d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs);
+        } else {
+            d.pool->run_split_multi(d.jobs_multi.data(), njobs);
+        }
     }
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;
@@ -4130,6 +5791,17 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
         // Every routed expert is asked of the cache.  Resident -> the GPU computes it.  Not resident -> it is
         // admitted and filled if there is room (which makes it a hit on THIS call, because the fill and the
         // kernel are on one stream in that order), and otherwise it stays a miss for the CPU.
+        // v100opt lavram: the landing pass, run FIRST for THIS layer, before any slot_of read.  Copies that
+        // were reserved as PENDING for this layer at the previous layer's dispatch are published here -
+        // non-blocking, cudaEventQuery only - and only those already arrived become resident.  An entry that
+        // has not arrived stays pending: a normal miss below, and its slot is never read.  OFF
+        // (STRATA_LA_VRAM unset) or without the LA arm: la_n_land stays 0 and nothing below runs.
+        int32_t la_just[64];
+        int la_n_land = 0, la_used_here = 0;
+        if (d.la != nullptr && d.la->copy_vram() && d.cache != nullptr) {
+            std::string la_err;
+            la_n_land = d.cache->land_pending(d.layers, la_err, la_just, (int) (sizeof(la_just) / sizeof(la_just[0])));
+        }
         d.n_hits = 0;
         for (int64_t i = 0; i < k; ++i) {
             const int64_t e = ids[i];
@@ -4140,6 +5812,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 const int32_t cand = d.cache->admit(d.layers, e);
                 if (cand == kNotResident) {
                     ++d.cache_refused;
+                    if (d.hs_on) d.hs_note(d.layers, e, 1);
                     continue;
                 }
                 // `blob` is asked ONLY for an expert about to be filled, so the source's read counter stays a
@@ -4155,15 +5828,21 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 }
                 d.src->note_async_read(b, cs);   // #1237: a page-locked stage buffer is not recycled under the queued copy
                 ++d.cache_admitted;
+                if (d.hs_on) d.hs_note(d.layers, e, 2);
                 slot = cand;
             } else {
                 ++d.cache_hits;
+                if (d.hs_on) d.hs_note(d.layers, e, 0);
+                // v100opt lavram: a hit this layer whose residency the landing pass above published THIS
+                // dispatch is a read-ahead the dispatch actually served (at most once per entry).
+                for (int p = 0; p < la_n_land; ++p) if (la_just[p] == e) { ++la_used_here; break; }
             }
             d.is_hit[(size_t) i] = 1;
             d.h_slot[(size_t) d.n_hits] = slot;
             d.h_dst[(size_t) d.n_hits] = (int32_t) i;
             ++d.n_hits;
         }
+        if (la_used_here > 0 && d.cache != nullptr) d.cache->note_la_used(la_used_here);   // v100opt lavram
         d.decided = true;
         if (d.n_hits <= 0) return;   // nothing resident yet: no GPU work, and nothing for `Combine` to add
 
@@ -5042,6 +6721,10 @@ bool ForesightSwap::init(int slots_per_layer, int64_t layers, int64_t experts, c
     card_mem.assign(devices.size(), nullptr);
     card_round.assign(devices.size(), ~0ull);
     card_used.assign(devices.size(), 0);
+    card_inflight_min.assign(devices.size(), 0);                         // v100opt fsmin
+    card_pred_idx.assign(devices.size(), std::vector<int32_t>{});       // fsminfix: per-card prediction slot lists
+    card_at_layer.reset(new std::atomic<int64_t>[devices.size()]);      // v100opt fsmin: the dispatch's current layer per card
+    for (size_t i = 0; i < devices.size(); ++i) card_at_layer[i].store(0, std::memory_order_relaxed);
     const auto& lay = strata::kernels::cpu::expert_layout();
     for (size_t c = 0; c < devices.size(); ++c) {
         uint64_t bytes = 0;
@@ -5115,19 +6798,59 @@ void ForesightSwap::fill_loop() {
         const int64_t l = idx / slots;
         const int dev = layer_dev[(size_t) l];
         if (dev != cur_dev) { cudaSetDevice(dev); cur_dev = dev; }
+        // v100opt fsmin staleness (fsminfix): a predicted copy is dropped before H2D only when the dispatch is
+        // strictly PAST its target layer (card_at_layer > l).  A copy whose target is being dispatched but whose
+        // expert is not yet consumed is kept: the per-card inflight backpressure and the per-layer cap, not mere
+        // entry into the target layer, control the flow.  A copy already launched is never cancelled.
+        // fsminstale: staleness is MEASURED at pop even when the drop is switched off (STRATA_FS_MIN_STALE=0).
+        if (minimal && sl.predicted && sl.expert >= 0 &&
+            card_at_layer[(size_t) layer_card[(size_t) l]].load(std::memory_order_acquire) > l) {
+            min_stale_at_pop.fetch_add(1, std::memory_order_relaxed);
+            if (min_stale_drop) min_stale.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (minimal && sl.predicted && sl.expert >= 0 && min_stale_drop &&
+            card_at_layer[(size_t) layer_card[(size_t) l]].load(std::memory_order_acquire) > l) {
+            std::lock_guard<std::mutex> bk(smu_);   // bookkeeping only, no CUDA call under smu_
+            where[(size_t) (l * n_expert + sl.expert)] = -1;
+            sl.expert = -1; sl.loading = false; sl.ready = false; sl.predicted = false; sl.used = false;
+            if (sl.counted) {   // fsminfix: abandon before start: release this prediction's inflight slot exactly once
+                const int cst = (int) layer_card[(size_t) l];
+                if (card_inflight_min[(size_t) cst] > 0) --card_inflight_min[(size_t) cst];
+                auto& vp = card_pred_idx[(size_t) cst];
+                auto it = std::find(vp.begin(), vp.end(), (int32_t) idx); if (it != vp.end()) vp.erase(it);
+                sl.counted = false;
+            }
+            ++pred_expired;   // v100opt lacopy: a predicted copy dropped before H2D is an expired copy
+            continue;
+        }
         cudaStream_t s = (cudaStream_t) card_stream[(size_t) layer_card[(size_t) l]];
         if (cudaMemcpyAsync((void*) sl.dptr, sl.src, sl.bytes, cudaMemcpyHostToDevice, s) != cudaSuccess ||
             cudaEventRecord((cudaEvent_t) sl.ev, s) != cudaSuccess) {
             cudaGetLastError();
             if (!failed.exchange(true)) std::fprintf(stderr, "strata serve: foresight swap: a copy failed - swap space off\n");
+            if (minimal && sl.counted) {   // fsminfix: a copy abandoned before H2D releases its inflight slot exactly once
+                const int cst = (int) layer_card[(size_t) l];
+                std::lock_guard<std::mutex> bk(smu_);
+                if (card_inflight_min[(size_t) cst] > 0) --card_inflight_min[(size_t) cst];
+                auto& vp = card_pred_idx[(size_t) cst];
+                auto it = std::find(vp.begin(), vp.end(), (int32_t) idx); if (it != vp.end()) vp.erase(it);
+                sl.counted = false;
+            }
             continue;   // never marked issued: the slot is never used
         }
         sl.issued.store(true, std::memory_order_release);
+        if (minimal && sl.predicted) {
+            min_started.fetch_add(1, std::memory_order_relaxed);
+            // fsminstale started-late: the copy began its H2D only after the dispatch had passed its target
+            // layer (reachable with STRATA_FS_MIN_STALE=0): diagnostic, never an anticipated copy.
+            if (card_at_layer[(size_t) layer_card[(size_t) l]].load(std::memory_order_acquire) > l)
+                min_started_late.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 }
 
 bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr) {
-    std::lock_guard<std::mutex> smu_lk(smu_);
+    std::unique_lock<std::mutex> smu_lk(smu_);   // v100opt fsdiag: released across the verify read-back below
     const int s = where[(size_t) (layer * n_expert + expert)];
     if (s < 0) return false;
     Slot& sl = slot[(size_t) (layer * slots + s)];
@@ -5136,16 +6859,44 @@ bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr)
         const cudaError_t q = cudaEventQuery((cudaEvent_t) sl.ev);
         if (q != cudaSuccess) {
             if (q != cudaErrorNotReady) cudaGetLastError();
+            if (minimal && sl.predicted) min_late_take.fetch_add(1, std::memory_order_relaxed);   // fsminfix: a started prediction whose copy was not ready at take()
             ++pending;
             return false;
         }
         sl.ready = true;
         sl.loading = false;
+        if (minimal && sl.predicted && sl.counted) {   // fsminfix: completion confirmed -> release this prediction's inflight slot exactly once
+            const int ct = layer_card[(size_t) layer];
+            if (card_inflight_min[(size_t) ct] > 0) --card_inflight_min[(size_t) ct];
+            auto& vp = card_pred_idx[(size_t) ct];
+            auto it = std::find(vp.begin(), vp.end(), (int32_t) (layer * slots + s)); if (it != vp.end()) vp.erase(it);
+            sl.counted = false;
+        }
         if (verify) {   // test mode: the bytes the GPU will read must be the expert's own
-            std::vector<uint8_t> back((size_t) sl.bytes);
-            const OnDevice on(layer_dev[(size_t) layer]);
-            const bool same = cudaMemcpy(back.data(), (const void*) sl.dptr, (size_t) sl.bytes, cudaMemcpyDeviceToHost) ==
-                                  cudaSuccess && std::memcmp(back.data(), sl.src, (size_t) sl.bytes) == 0;
+            // v100opt fsdiag: the read-back is a blocking device transfer.  Do NOT hold the global smu_ across
+            // it (it would serialize the look-ahead / pool threads behind one slot's read), and do NOT use the
+            // legacy null stream (it implicitly waits on other blocking work).  The copy already landed (the
+            // event query above returned cudaSuccess), so waiting only the card's own NonBlocking stream is
+            // bounded.  The slot is guarded for its full reuse window so it cannot be stolen mid-read; the
+            // reuse rule (last_ref + depth) is stamped exactly as the non-verify path stamps it.
+            sl.verifying.store(true, std::memory_order_release);
+            sl.last_ref = completed.load(std::memory_order_acquire);
+            const int dev = layer_dev[(size_t) layer];
+            const uint64_t bytes = sl.bytes;
+            const unsigned long long dptr = sl.dptr;
+            smu_lk.unlock();                                   // smu_ is free for the whole read-back
+            std::vector<uint8_t> back((size_t) bytes);
+            bool same = false;
+            {
+                const OnDevice on(dev);
+                cudaStream_t cs = (cudaStream_t) card_stream[(size_t) layer_card[(size_t) layer]];
+                same = cudaMemcpyAsync(back.data(), (const void*) dptr, (size_t) bytes, cudaMemcpyDeviceToHost, cs) ==
+                       cudaSuccess && cudaStreamSynchronize(cs) == cudaSuccess &&
+                       std::memcmp(back.data(), sl.src, (size_t) bytes) == 0;
+            }
+            smu_lk.lock();                                     // re-take smu_ only to publish the verdict
+            sl.verifying.store(false, std::memory_order_release);
+            if (diag) diag_take_wait.fetch_add(1, std::memory_order_relaxed);
             if (same) ++verify_ok;
             else {
                 cudaGetLastError();
@@ -5155,6 +6906,22 @@ bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr)
                 sl.expert = -1;
                 return false;
             }
+            if (sl.predicted && !sl.used) ++pred_used;   // v100opt lacopy: verify-serve marks a predicted copy as useful
+            if (minimal && sl.predicted && !sl.used) {   // fsminfix: verify-serve marks the copy used; inflight already freed at completion
+                sl.used = true; min_used.fetch_add(1, std::memory_order_relaxed);
+            }
+            ptr = sl.dptr;
+            ++hits;
+            return true;
+        }
+    }
+    if (minimal) {   // fsmin: advance the card's dispatch clock (the worker's staleness reference) and mark the copy used
+        const int ct = layer_card[(size_t) layer];
+        int64_t cur = card_at_layer[ct].load(std::memory_order_relaxed);
+        while (layer > cur && !card_at_layer[ct].compare_exchange_weak(cur, layer)) {}
+        if (sl.predicted && !sl.used) ++pred_used;   // v100opt lacopy: serving marks a predicted copy as useful
+        if (sl.predicted && !sl.used) {   // fsminfix: serve only marks the copy used; its inflight slot was already freed at completion confirmation
+            sl.used = true; min_used.fetch_add(1, std::memory_order_relaxed);
         }
     }
     sl.last_ref = completed.load(std::memory_order_acquire);
@@ -5185,6 +6952,11 @@ void ForesightSwap::unhold(int64_t layer, int32_t expert) {
 
 void ForesightSwap::note_miss(ExpertSource* src, int64_t layer, int32_t expert) {
     std::lock_guard<std::mutex> smu_lk(smu_);
+    if (minimal && layer >= 0 && layer < n_layers) {   // fsmin: record the dispatch's current layer (worker staleness clock)
+        const int ct = layer_card[(size_t) layer];
+        int64_t cur = card_at_layer[ct].load(std::memory_order_relaxed);
+        while (layer > cur && !card_at_layer[ct].compare_exchange_weak(cur, layer)) {}
+    }
     request_locked(src, layer, expert, false);
 }
 
@@ -5206,8 +6978,47 @@ void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
         if (miss_cnt[key] < admit) return;
     }
     const int c = layer_card[(size_t) layer];
+    // fsminstale: predicted-only entry diagnostics, measured BEFORE the reap/backpressure so a refusal never
+    // hides how late the prediction was published (lag = card_at_layer - target, only when positive).
+    if (predicted_copy && minimal) {
+        const int64_t atl = card_at_layer[(size_t) c].load(std::memory_order_relaxed);
+        if (atl > layer) {
+            min_stale_at_predict.fetch_add(1, std::memory_order_relaxed);
+            const uint64_t lag = (uint64_t) (atl - layer);
+            min_lag_layers_sum.fetch_add(lag, std::memory_order_relaxed);
+            uint64_t mx = min_lag_layers_max.load(std::memory_order_relaxed);
+            while (lag > mx && !min_lag_layers_max.compare_exchange_weak(mx, lag)) {}
+        }
+    }
     if (card_round[(size_t) c] != now) { card_round[(size_t) c] = now; card_used[(size_t) c] = 0; }
     if (card_used[(size_t) c] >= budget) { ++over_budget; return; }
+    if (predicted_copy && minimal) {   // fsminfix: reap already-completed/abandoned predictions on this card BEFORE backpressure so a finished copy always frees a budget slot (no permanent refusal)
+        auto& vp = card_pred_idx[(size_t) c];
+        for (size_t vi = 0; vi < vp.size();) {
+            Slot& ps = slot[(size_t) vp[vi]];
+            bool done = false;
+            if (ps.counted && ps.predicted) {
+                if (ps.ready) {
+                    done = true;                                        // landed earlier, release
+                } else if (ps.loading && ps.issued.load(std::memory_order_acquire)) {
+                    const cudaError_t rq = cudaEventQuery((cudaEvent_t) ps.ev);   // non-blocking completion check
+                    if (rq == cudaSuccess) { ps.ready = true; ps.loading = false; done = true; }
+                    else if (rq != cudaErrorNotReady) cudaGetLastError();
+                } else if (ps.expert < 0) {
+                    done = true;                                        // abandoned/never started -> abandon-before-start release
+                }
+            }
+            if (done) {
+                if (ps.counted && card_inflight_min[(size_t) c] > 0) --card_inflight_min[(size_t) c];
+                ps.counted = false;
+                vp.erase(vp.begin() + (ptrdiff_t) vi);
+            } else { ++vi; }
+        }
+    }
+    if (predicted_copy && minimal && card_inflight_min[(size_t) c] >= min_inflight) {   // fsmin: predictions capped per card, never real misses
+        min_backpressure.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     if (src == nullptr || !src->pinned(layer, expert)) return;   // async copies need the pinned arena
     const uint8_t* b = src->blob(layer, expert);
     if (b == nullptr) return;
@@ -5221,14 +7032,39 @@ void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
             if (q != cudaSuccess) { if (q != cudaErrorNotReady) cudaGetLastError(); continue; }
             sl.loading = false;
             sl.ready = true;
+            if (minimal && sl.counted) {   // fsminfix: scan confirms a landed predicted copy -> release its inflight slot once
+                if (card_inflight_min[(size_t) c] > 0) --card_inflight_min[(size_t) c];
+                auto& vp = card_pred_idx[(size_t) c];
+                auto it = std::find(vp.begin(), vp.end(), (int32_t) (layer * slots + s)); if (it != vp.end()) vp.erase(it);
+                sl.counted = false;
+            }
         }
         if (sl.expert == -1) { best = s; break; }      // never used (a dropped slot, kDropped, waits like a used one)
+        if (sl.verifying.load(std::memory_order_acquire)) continue;   // v100opt fsdiag: a verify read-back is in flight
+        if (minimal && sl.predicted && !sl.used) {   // fsmin anti-churn: do not reclaim a predicted copy that has never been
+                                                     // served while its keep window is open AND the dispatch has not yet reached
+                                                     // its target layer.  Stale or window-expired copies become normal candidates.
+            const bool stale = layer <= card_at_layer[(size_t) c].load(std::memory_order_relaxed);
+            const bool kept = sl.last_ref + (uint64_t) min_keep > now;
+            if (!stale && kept) continue;
+        }
         if (sl.last_ref + (uint64_t) depth > now) continue;
         if (sl.last_ref < best_ref) { best_ref = sl.last_ref; best = s; }
     }
     if (best < 0) { ++busy; return; }
     Slot& sl = slot[(size_t) (layer * slots + best)];
     if (sl.expert >= 0) where[(size_t) (layer * n_expert + sl.expert)] = -1;
+    if (minimal) {   // fsminfix: a counted prediction reaching reclaim without a completion confirmation (window-expired or held) releases its inflight slot exactly once
+        if (sl.predicted && sl.counted) {
+            if (card_inflight_min[(size_t) c] > 0) --card_inflight_min[(size_t) c];
+            auto& vp = card_pred_idx[(size_t) c];
+            auto it = std::find(vp.begin(), vp.end(), (int32_t) (layer * slots + best)); if (it != vp.end()) vp.erase(it);
+            sl.counted = false;
+            if (sl.issued.load(std::memory_order_acquire)) min_landed_unused.fetch_add(1, std::memory_order_relaxed);
+            else min_evict_unused.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (sl.predicted && !sl.used) ++pred_expired;   // v100opt lacopy: a predicted slot overwritten before ever being served
     sl.expert = expert;
     sl.ready = false;
     sl.loading = true;
@@ -5236,9 +7072,13 @@ void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
     sl.src = b;
     sl.last_ref = now;
     where[key] = (int16_t) best;
+    sl.predicted = predicted_copy;
+    sl.used = false;
+    sl.counted = (predicted_copy && minimal);
+    if (predicted_copy && minimal) { ++card_inflight_min[(size_t) c]; min_queued.fetch_add(1, std::memory_order_relaxed); card_pred_idx[(size_t) c].push_back((int32_t) (layer * slots + best)); }
     ++card_used[(size_t) c];
     ++copies;
-    if (predicted_copy) ++predicted;
+    if (predicted_copy) { ++predicted; pred_bytes += sl.bytes; }   // v100opt lacopy: the predicted copies' byte traffic entered the queue
     {
         std::lock_guard<std::mutex> lk(mu_);
         queue_.push_back(layer * slots + best);
@@ -5256,6 +7096,33 @@ std::string ForesightSwap::report() const {
     std::string r = buf;
     if (dropped > 0) r += ", " + std::to_string(dropped) + " dropped by exchanges";
     if (verify) r += ", verified " + std::to_string(verify_ok) + " ok / " + std::to_string(verify_bad) + " BAD";
+    if (minimal) {   // v100opt fsmin detail (spec section 5)
+        char mb[512];
+        std::snprintf(mb, sizeof mb, " minimal: queued %llu, started %llu, used %llu, stale %llu, backpressure %llu, evicted-unused %llu, landed-unused %llu, late-take %llu, stale-at-predict %llu, stale-at-pop %llu, lag-layers-sum %llu, lag-layers-max %llu, started-late %llu",
+                      (unsigned long long) min_queued.load(std::memory_order_relaxed),
+                      (unsigned long long) min_started.load(std::memory_order_relaxed),
+                      (unsigned long long) min_used.load(std::memory_order_relaxed),
+                      (unsigned long long) min_stale.load(std::memory_order_relaxed),
+                      (unsigned long long) min_backpressure.load(std::memory_order_relaxed),
+                      (unsigned long long) min_evict_unused.load(std::memory_order_relaxed),
+                      (unsigned long long) min_landed_unused.load(std::memory_order_relaxed),
+                      (unsigned long long) min_late_take.load(std::memory_order_relaxed),
+                      (unsigned long long) min_stale_at_predict.load(std::memory_order_relaxed),
+                      (unsigned long long) min_stale_at_pop.load(std::memory_order_relaxed),
+                      (unsigned long long) min_lag_layers_sum.load(std::memory_order_relaxed),
+                      (unsigned long long) min_lag_layers_max.load(std::memory_order_relaxed),
+                      (unsigned long long) min_started_late.load(std::memory_order_relaxed));
+        r += mb;
+    }
+    if (predicted > 0) {   // v100opt lacopy: the copy-arm accounting (publications, useful, expired, traffic).
+                           // Only ever present when a predicted copy was queued, so a run without any (the
+                           // default, or FS off) keeps the report byte-identical.
+        char lb[256];
+        std::snprintf(lb, sizeof lb, " la-copy: published %llu, useful-served %llu, expired %llu, traffic %.1f MiB",
+                      (unsigned long long) predicted, (unsigned long long) pred_used,
+                      (unsigned long long) pred_expired, (double) pred_bytes / 1048576.0);
+        r += lb;
+    }
     return r;
 }
 
@@ -5275,6 +7142,14 @@ ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const st
     f->admit = env_int("STRATA_FS_ADMIT", 1, 1);
     f->depth = env_int("STRATA_FS_DEPTH", 4, 2);
     f->verify = env_int("STRATA_FS_VERIFY", 0, 0) != 0;
+    f->diag = env_int("STRATA_FS_DIAG", 0, 0) != 0;   // v100opt fsdiag: non-blocking counters only, never gates a path
+    // v100opt fsmin (STRATA_FS_MINIMAL=1): the rare-prediction policy.  OFF by default: nothing below changes the legacy path.
+    f->minimal = env_int("STRATA_FS_MINIMAL", 0, 0) != 0;
+    f->min_ranks = env_int("STRATA_FS_MIN_RANKS", 2, 1);
+    f->min_per_layer = env_int("STRATA_FS_MIN_PER_LAYER", 2, 1);
+    f->min_inflight = env_int("STRATA_FS_MIN_INFLIGHT", 1, 0);
+    f->min_keep = env_int("STRATA_FS_MIN_KEEP_WINDOWS", 4, 1);
+    f->min_stale_drop = env_int("STRATA_FS_MIN_STALE", 1, 0) != 0;   // fsminstale: default 1 keeps the fsmin stale drop; 0 measures staleness only
     std::string err;
     if (!f->init(std::min(slots, 64), layers, experts, card_of_layer, devices, err)) {
         std::fprintf(stderr, "strata serve: foresight swap: %s - swap space off\n", err.c_str());
@@ -5284,6 +7159,9 @@ ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const st
     std::fprintf(stderr, "strata serve: foresight swap: %d slots per layer on %zu card(s), up to %d copies per card and "
                          "window, admit after %d miss(es), reuse after %d windows\n",
                  f->slots, devices.size(), f->budget, f->admit, f->depth);
+    if (f->minimal)
+        std::fprintf(stderr, "strata serve: foresight swap MINIMAL on: ranks <=%d, <=%d ids/layer, inflight/card <=%d, keep %d windows, verify %d, stale-drop %d\n",
+                     f->min_ranks, f->min_per_layer, f->min_inflight, f->min_keep, f->verify ? 1 : 0, f->min_stale_drop ? 1 : 0);
     return f;
 }
 

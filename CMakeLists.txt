@@ -259,6 +259,11 @@ target_link_libraries(strata-dequant PRIVATE strata_artifact)
 # this file is now nothing but the CLI entry point, and its inherited guard spells that as a "selftest"
 target_compile_definitions(strata-dequant PRIVATE STRATA_DEQUANT_SELFTEST)
 if(STRATA_BUILD_TESTS)
+  # v100opt tpspecpipe: CPU-only transactional drafter-KV journal test (no CUDA deps).
+  add_executable(tpspecpipe_kv_journal_test tests/tpspecpipe_kv_journal_test.cpp)
+  target_include_directories(tpspecpipe_kv_journal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_features(tpspecpipe_kv_journal_test PRIVATE cxx_std_17)
+  add_test(NAME tpspecpipe_kv_journal_test COMMAND tpspecpipe_kv_journal_test)
   add_executable(logit_bias_test src/core/logit_bias_test.cpp)
   target_include_directories(logit_bias_test PRIVATE include)
   add_test(NAME logit_bias_test COMMAND logit_bias_test)
@@ -359,7 +364,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
   # kernels link `strata_artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
   # reference is the whole point - a kernel checked against another copy of itself proves nothing.
-  add_library(strata_kernels STATIC src/kernels/cuda/dequant_s2.cu src/kernels/cuda/s2_gemv.cu
+  add_library(strata_kernels STATIC src/kernels/cuda/dequant_s2.cu src/kernels/cuda/tp_ring.cu src/kernels/cuda/s2_gemv.cu
                           src/kernels/cuda/s_gemv.cu
                           src/kernels/cuda/s2_gemv_quads.cu
                           src/kernels/cuda/s2_gemv_fast.cu
@@ -395,6 +400,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/kv_stream.cu
                           src/kernels/cuda/kv_q4.cu
                           src/kernels/cuda/fused_gr.cu
+                          src/kernels/cuda/hc_sfnx.cu
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu
                           src/kernels/cuda/qsa_prompt_attn.cu
@@ -449,6 +455,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # fork: the Daily's decode attention (STRATA_ATTN_DAILY=1: PR #540's chunk kernel on every card and the bounded
     # merge) against upstream's kernels, bitwise; the production entries checked with the variable off and on
     add_executable(qsa_merge_daily_parity src/kernels/qsa_merge_daily_parity.cpp)
+    add_executable(qsa_mma_tol_parity src/kernels/qsa_mma_tol_parity.cpp)
+    target_include_directories(qsa_mma_tol_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(qsa_mma_tol_parity PRIVATE strata_kernels CUDA::cudart)
     target_include_directories(qsa_merge_daily_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_merge_daily_parity PRIVATE strata_kernels CUDA::cudart)
     add_test(NAME qsa_merge_daily_parity_default COMMAND qsa_merge_daily_parity)
@@ -556,6 +565,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
     src/core/remote_expert_opt.cu
+    src/core/lookahead_gpu.cu
+
+
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
     src/core/arch_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
@@ -591,6 +603,65 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(file_expert_source_test PRIVATE strata_engine)
     add_test(NAME file_expert_source_test COMMAND file_expert_source_test)
     set_tests_properties(file_expert_source_test PROPERTIES TIMEOUT 60)
+    # v100opt lagpu3fix: host-side lifecycle test of the REAL RouterLookahead async predictor with the ring
+    # unattached (CPU-only, no GPU): proves the predictor consumes its bounded job queue instead of parking.
+    add_executable(lookahead_async_host_test tests/core/lookahead_async_host_test.cpp)
+    target_include_directories(lookahead_async_host_test PRIVATE include)
+    target_link_libraries(lookahead_async_host_test PRIVATE strata_engine)
+    add_test(NAME lookahead_async_host_test COMMAND lookahead_async_host_test)
+    set_tests_properties(lookahead_async_host_test PROPERTIES TIMEOUT 60)
+    # v100opt lahorizons: CPU-only host test of the real RouterLookahead horizon measurement (async predictor,
+    # horizons 2/4/8, GPU ring unattached): horizon target indices, clock feed, before/late invariant, top-32
+    # non-resident recall.  No GPU, no libc sleep (chrono+yield pacing).
+    add_executable(lookahead_horizons_host_test tests/core/lookahead_horizons_host_test.cpp)
+    target_include_directories(lookahead_horizons_host_test PRIVATE include)
+    target_link_libraries(lookahead_horizons_host_test PRIVATE strata_engine)
+    add_test(NAME lookahead_horizons_host_test COMMAND lookahead_horizons_host_test)
+    set_tests_properties(lookahead_horizons_host_test PROPERTIES TIMEOUT 90)
+    # v100opt latiming: CPU-only host test of the NORMAL l+1 publication timing (async predictor, GPU ring
+    # unattached, no horizon job): one slot, before/stale/late invariant, exact wall submit->publish buckets,
+    # top-32 non-resident recall at the target layer, and the slot position when horizons are also armed.
+    add_executable(lookahead_l1_timing_host_test tests/core/lookahead_l1_timing_host_test.cpp)
+    target_include_directories(lookahead_l1_timing_host_test PRIVATE include)
+    target_link_libraries(lookahead_l1_timing_host_test PRIVATE strata_engine)
+    add_test(NAME lookahead_l1_timing_host_test COMMAND lookahead_l1_timing_host_test)
+    set_tests_properties(lookahead_l1_timing_host_test PROPERTIES TIMEOUT 90)
+    # v100opt laingraph (spec-la-ingraph): CPU-only host test of the in-graph predictor's table layout, its
+    # bounds and its window-lifetime rule (fresh / stale / no-prediction / invalid, an in-flight window's
+    # slot never erased).  No GPU, no CUDA device, no engine run.
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/la_ingraph_layout_host_test.cpp")
+      add_executable(la_ingraph_layout_host_test tests/core/la_ingraph_layout_host_test.cpp)
+      target_include_directories(la_ingraph_layout_host_test PRIVATE include)
+      add_test(NAME la_ingraph_layout_host_test COMMAND la_ingraph_layout_host_test)
+      set_tests_properties(la_ingraph_layout_host_test PROPERTIES TIMEOUT 60)
+    endif()
+    # v100opt lacopy (LA-INGRAPH-COPY): CPU-only host test of the copy arm's selection rule (fresh gate, rank
+    # order, dedup, cap clamp, out-of-range target, the OFF default).  Header-only: no CUDA, no engine run.
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/la_copy_host_test.cpp")
+      add_executable(la_copy_host_test tests/core/la_copy_host_test.cpp)
+      target_include_directories(la_copy_host_test PRIVATE include)
+      add_test(NAME la_copy_host_test COMMAND la_copy_host_test)
+      set_tests_properties(la_copy_host_test PROPERTIES TIMEOUT 60)
+    endif()
+    # v100opt lavram: CPU-only host test of the bounded PENDING VRAM read-ahead state machine (reserve a free
+    # slot + async H2D copy + event -> non-blocking land_pending publishes residency ONLY at arrival; the normal
+    # admit sees a pending expert and refuses a second write).  Mock CUDA via --wrap; no GPU, no engine run.
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/la_vram_pending_host_test.cpp"
+       AND NOT STRATA_ENABLE_HIP AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      add_executable(la_vram_pending_host_test tests/core/la_vram_pending_host_test.cpp)
+      target_include_directories(la_vram_pending_host_test PRIVATE include)
+      target_link_libraries(la_vram_pending_host_test PRIVATE strata_engine)
+      target_link_options(la_vram_pending_host_test PRIVATE
+        -Wl,--wrap=cudaMalloc -Wl,--wrap=cudaFree -Wl,--wrap=cudaMemset -Wl,--wrap=cudaMemGetInfo
+        -Wl,--wrap=cudaDeviceGetAttribute -Wl,--wrap=cudaMemcpy -Wl,--wrap=cudaMemcpyAsync
+        -Wl,--wrap=cudaStreamCreateWithFlags -Wl,--wrap=cudaStreamDestroy -Wl,--wrap=cudaStreamSynchronize
+        -Wl,--wrap=cudaDeviceSynchronize -Wl,--wrap=cudaGetLastError -Wl,--wrap=cudaGetErrorString
+        -Wl,--wrap=cudaEventCreateWithFlags -Wl,--wrap=cudaEventDestroy -Wl,--wrap=cudaEventRecord
+        -Wl,--wrap=cudaEventQuery)
+      add_test(NAME la_vram_pending_host_test COMMAND la_vram_pending_host_test)
+      set_tests_properties(la_vram_pending_host_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+    endif()
+
     add_executable(vmm_test tests/core/vmm_test.cpp)
     target_link_libraries(vmm_test PRIVATE strata_engine)
     add_test(NAME vmm_test COMMAND vmm_test)
@@ -609,6 +680,76 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
         -Wl,--wrap=cudaMemGetInfo -Wl,--wrap=cudaHostAlloc -Wl,--wrap=cudaFreeHost)
       add_test(NAME split_lend_complement_test COMMAND split_lend_complement_test)
       set_tests_properties(split_lend_complement_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+    endif()
+    # v100opt fsdiag: host-side test of the REAL ForesightSwap (CPU only, no GPU, no engine run).  A mock CUDA
+    # backend via --wrap demonstrates the smu_ invariant: a blocking verify read-back must NOT be held under the
+    # global mutex.  Covers take() not-ready, saturation, hold/unhold, last_ref+depth reuse and concurrent verify.
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/foresight_swap_host_test.cpp"
+       AND NOT STRATA_ENABLE_HIP AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      add_executable(foresight_swap_host_test tests/core/foresight_swap_host_test.cpp)
+      target_include_directories(foresight_swap_host_test PRIVATE include)
+      target_link_libraries(foresight_swap_host_test PRIVATE strata_engine)
+      target_link_options(foresight_swap_host_test PRIVATE
+        -Wl,--wrap=cudaMalloc -Wl,--wrap=cudaFree -Wl,--wrap=cudaMemcpy -Wl,--wrap=cudaMemcpyAsync
+        -Wl,--wrap=cudaStreamCreateWithFlags -Wl,--wrap=cudaStreamDestroy -Wl,--wrap=cudaStreamSynchronize
+        -Wl,--wrap=cudaDeviceSynchronize -Wl,--wrap=cudaGetLastError -Wl,--wrap=cudaGetErrorString
+        -Wl,--wrap=cudaGetDevice -Wl,--wrap=cudaSetDevice
+        -Wl,--wrap=cudaEventCreateWithFlags -Wl,--wrap=cudaEventDestroy
+        -Wl,--wrap=cudaEventRecord -Wl,--wrap=cudaEventQuery)
+      add_test(NAME foresight_swap_host_test COMMAND foresight_swap_host_test)
+      set_tests_properties(foresight_swap_host_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+      # v100opt lacopy: host-side fsmin LIFECYCLE diagnostic (CPU only, no GPU, no engine run).  card_at_layer
+      # is a per-card HIGH-WATER layer (advanced only by take()/note_miss CAS, never window-wrapped): an
+      # ANTICIPATORY predicted copy aimed at a lower next-window target reads card_at_layer > target ->
+      # stale-at-predict/stale-at-pop/pred_expired, while a copy aimed AT the high-water layer (==) survives.
+      # Orthogonal to the in-graph prediction epoch, which is why a fresh H2 prediction is still killed.
+      if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/foresight_fsmin_lifecycle_host_test.cpp")
+        add_executable(foresight_fsmin_lifecycle_host_test tests/core/foresight_fsmin_lifecycle_host_test.cpp)
+        target_include_directories(foresight_fsmin_lifecycle_host_test PRIVATE include)
+        target_link_libraries(foresight_fsmin_lifecycle_host_test PRIVATE strata_engine)
+        target_link_options(foresight_fsmin_lifecycle_host_test PRIVATE
+          -Wl,--wrap=cudaMalloc -Wl,--wrap=cudaFree -Wl,--wrap=cudaMemcpy -Wl,--wrap=cudaMemcpyAsync
+          -Wl,--wrap=cudaStreamCreateWithFlags -Wl,--wrap=cudaStreamDestroy -Wl,--wrap=cudaStreamSynchronize
+          -Wl,--wrap=cudaDeviceSynchronize -Wl,--wrap=cudaGetLastError -Wl,--wrap=cudaGetErrorString
+          -Wl,--wrap=cudaGetDevice -Wl,--wrap=cudaSetDevice
+          -Wl,--wrap=cudaEventCreateWithFlags -Wl,--wrap=cudaEventDestroy
+          -Wl,--wrap=cudaEventRecord -Wl,--wrap=cudaEventQuery)
+      add_test(NAME foresight_fsmin_lifecycle_host_test COMMAND foresight_fsmin_lifecycle_host_test)
+      set_tests_properties(foresight_fsmin_lifecycle_host_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+      endif()
+
+      # v100opt fsm3: host-side handshake test of the REAL RouterLookahead (M3 async ON, no GPU) against the
+      # REAL ForesightSwap around its destruction (CPU only, no engine run).  Proves the async predictor never
+      # contacts the swap (so freeing it after FsDetach is safe) and that the sync busy_ guard is intact.
+      if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/fsm3_fs_detach_host_test.cpp")
+        add_executable(fsm3_fs_detach_host_test tests/core/fsm3_fs_detach_host_test.cpp)
+        target_include_directories(fsm3_fs_detach_host_test PRIVATE include)
+        target_link_libraries(fsm3_fs_detach_host_test PRIVATE strata_engine)
+        target_link_options(fsm3_fs_detach_host_test PRIVATE
+          -Wl,--wrap=cudaMalloc -Wl,--wrap=cudaFree -Wl,--wrap=cudaMemcpy -Wl,--wrap=cudaMemcpyAsync
+          -Wl,--wrap=cudaStreamCreateWithFlags -Wl,--wrap=cudaStreamDestroy -Wl,--wrap=cudaStreamSynchronize
+          -Wl,--wrap=cudaDeviceSynchronize -Wl,--wrap=cudaGetLastError -Wl,--wrap=cudaGetErrorString
+          -Wl,--wrap=cudaGetDevice -Wl,--wrap=cudaSetDevice
+          -Wl,--wrap=cudaEventCreateWithFlags -Wl,--wrap=cudaEventDestroy
+          -Wl,--wrap=cudaEventRecord -Wl,--wrap=cudaEventQuery)
+        add_test(NAME fsm3_fs_detach_host_test COMMAND fsm3_fs_detach_host_test)
+        set_tests_properties(fsm3_fs_detach_host_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+        # v100opt fsmin: host-side test of the REAL ForesightSwap minimal-prediction policy (CPU only, no GPU).
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/fsmin_swap_host_test.cpp")
+          add_executable(fsmin_swap_host_test tests/core/fsmin_swap_host_test.cpp)
+          target_include_directories(fsmin_swap_host_test PRIVATE include)
+          target_link_libraries(fsmin_swap_host_test PRIVATE strata_engine)
+          target_link_options(fsmin_swap_host_test PRIVATE
+            -Wl,--wrap=cudaMalloc -Wl,--wrap=cudaFree -Wl,--wrap=cudaMemcpy -Wl,--wrap=cudaMemcpyAsync
+            -Wl,--wrap=cudaStreamCreateWithFlags -Wl,--wrap=cudaStreamDestroy -Wl,--wrap=cudaStreamSynchronize
+            -Wl,--wrap=cudaDeviceSynchronize -Wl,--wrap=cudaGetLastError -Wl,--wrap=cudaGetErrorString
+            -Wl,--wrap=cudaGetDevice -Wl,--wrap=cudaSetDevice
+            -Wl,--wrap=cudaEventCreateWithFlags -Wl,--wrap=cudaEventDestroy
+            -Wl,--wrap=cudaEventRecord -Wl,--wrap=cudaEventQuery)
+          add_test(NAME fsmin_swap_host_test COMMAND fsmin_swap_host_test)
+          set_tests_properties(fsmin_swap_host_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+        endif()
+      endif()
     endif()
   endif()
   # #477: the learned expert profile (--expert-profile-save): its order and make_profile.py's file format (CPU only)
@@ -1018,6 +1159,48 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(fused_gr_bench src/kernels/fused_gr_bench.cpp)
   target_include_directories(fused_gr_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(fused_gr_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_executable(gdn_tp_bench src/kernels/gdn_tp_bench.cpp)   # v100opt
+  target_include_directories(gdn_tp_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(gdn_tp_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_executable(tp_split_bench src/kernels/tp_split_bench.cpp)   # v100opt E1
+  target_include_directories(tp_split_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(tp_split_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_executable(tp_load_test src/kernels/tp_load_test.cpp)   # v100opt E1: TP shares on the real weights
+  target_include_directories(tp_load_test PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(tp_load_test PRIVATE strata_engine)
+  add_executable(moe_tp_ceiling_bench src/kernels/moe_tp_ceiling_bench.cpp)   # v100opt E3c: MoE TP compute ceiling (whole vs two half-FF)
+  target_include_directories(moe_tp_ceiling_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(moe_tp_ceiling_bench PRIVATE strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
+  add_executable(tpcache_bench src/kernels/tp_cache_bench.cpp)   # v100opt tpcache: realistic TP expert cache (profile residency + synchronous host/PCIe miss, no ZERO blob)
+  target_include_directories(tpcache_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(tpcache_bench PRIVATE strata_kernels strata_kernels_cpu strata_artifact strata_engine ${_strata_gpu_runtime_target})
+  add_executable(tp_miss_bench src/kernels/tp_miss_bench.cpp)   # v100opt tpmiss: production CPU/GPU miss split in the TP bench (half-FF resident + PCIe-share weights vs CPU-share result-row copies)
+  target_include_directories(tp_miss_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(tp_miss_bench PRIVATE strata_kernels strata_kernels_cpu strata_artifact strata_engine ${_strata_gpu_runtime_target})
+  add_executable(tpprod_bench src/kernels/tpprod_bench.cpp)   # v100opt tpprod: REAL production expert path (dynamic profile tier + CPU-recouvered GGUF demi blobs, no ZERO blob, no GPU) in the TP harness
+  target_include_directories(tpprod_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(tpprod_bench PRIVATE strata_kernels strata_kernels_cpu strata_artifact strata_engine ${_strata_gpu_runtime_target})
+  add_executable(tpoverlap_bench src/kernels/tpoverlap_bench.cpp)   # v100opt tpoverlap: same harness, but the CPU miss recouvrement runs on a worker pool IN PARALLEL with the hit (GPU-proxy) work, like production's doorbell/flag overlap
+  target_include_directories(tpoverlap_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(tpoverlap_bench PRIVATE strata_kernels strata_kernels_cpu strata_artifact strata_engine ${_strata_gpu_runtime_target})
+  add_executable(tp_cpu_split_bench src/kernels/tp_cpu_split_bench.cpp)   # v100opt tpcpusplit (Option B): whole experts spread over the two CPU sockets, the miss computed on the owning socket; the CPU-only parity test (bitwise owner-whole==ref, coverage marks, ownership balance).  No GPU at runtime (only ExpertCache's ownership rule + the host CPU expert kernels).
+  target_include_directories(tp_cpu_split_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(tp_cpu_split_bench PRIVATE strata_kernels strata_kernels_cpu strata_artifact strata_engine ${_strata_gpu_runtime_target})
+  add_executable(tp_cpu_split_dispatch_test src/kernels/tp_cpu_split_dispatch_test.cpp)   # v100opt tpcpusplit2: the INTEGRATED whole-expert socket dispatch, host-tested: two node-pinned ExpertPools + the serve path's own expert_jobs_split_by_owner + ExpertCache::cpu_owner. Proves placement, bitwise routing equivalence (split==single pool), coverage, ownership balance. No GPU at runtime.
+  target_include_directories(tp_cpu_split_dispatch_test PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(tp_cpu_split_dispatch_test PRIVATE strata_kernels strata_kernels_cpu strata_artifact strata_engine ${_strata_gpu_runtime_target})
+  add_executable(tp_cpu_split_mapping_test src/kernels/tp_cpu_split_mapping_test.cpp)   # v100opt prodnuma: global/local layer-index mapping of the whole-expert CPU ownership (48-layer serve vs a card's 24-layer local view), CPU-only, no GPU/model/pool: proves the serve's global 48-layer cache gives a valid owner for layers 24..47 (no -1), the owner equals expert_cpu_owner, is deterministic and balanced, and the partition is idempotent with the sum unchanged.
+  target_include_directories(tp_cpu_split_mapping_test PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(tp_cpu_split_mapping_test PRIVATE strata_kernels strata_kernels_cpu strata_artifact strata_engine ${_strata_gpu_runtime_target})
+  add_executable(tp_cpu_split_par_test src/kernels/tp_cpu_split_par_test.cpp)   # v100opt pnpar: the PARALLEL dual-pool split vs the single pool and vs the sequential split, CPU-only: bitwise parity repeated over 8 rounds (race shaking), coverage exactly-once, and the boundaries (1 expert, 2 same-owner -> par inert, 2 diff-owner, node0-only / node1-only job sets, odd 5/7 experts, token counts 1/2/8=MAXT), driving the SAME expert_jobs_split_by_owner + expert_split_run_parallel the serve dispatch runs.
+  target_include_directories(tp_cpu_split_par_test PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(tp_cpu_split_par_test PRIVATE strata_kernels strata_kernels_cpu strata_artifact strata_engine ${_strata_gpu_runtime_target})
+  add_executable(tp_real_tier_parity src/kernels/tp_real_tier_parity.cpp)   # v100opt tprealcache-fix: targeted per-(layer,expert) real-tier demi merge vs whole-expert reference (CPU only, no GPU at runtime)
+  target_include_directories(tp_real_tier_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(tp_real_tier_parity PRIVATE strata_kernels strata_kernels_cpu strata_artifact strata_engine ${_strata_gpu_runtime_target})
+  add_executable(tp_ring_test src/kernels/tp_ring_test.cpp)   # v100opt E2: the two-card sum
+  target_include_directories(tp_ring_test PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(tp_ring_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_executable(router_chain_bench src/kernels/router_chain_bench.cpp)
   target_include_directories(router_chain_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(router_chain_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -1026,6 +1209,22 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(b6_mmvq_bench src/kernels/b6_mmvq_bench.cpp)
     target_include_directories(b6_mmvq_bench PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(b6_mmvq_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_executable(qpn_iq4_bench src/kernels/qpn_iq4_bench.cu)
+    target_include_directories(qpn_iq4_bench PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(qpn_iq4_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_executable(qpn_iq4_small_bench src/kernels/qpn_iq4_small_bench.cu)   # v100opt QPN-SMALL (spec-qpn-small): opt-in small-window variants v0/v1a/v1b/v1c; V2 skipped, see file tail
+    target_include_directories(qpn_iq4_small_bench PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(qpn_iq4_small_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_executable(router_bell_bench src/kernels/router_bell_bench.cu)
+    target_include_directories(router_bell_bench PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(router_bell_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_executable(hc_sfnx_split_test src/kernels/hc_sfnx_split_test.cu)
+    target_include_directories(hc_sfnx_split_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(hc_sfnx_split_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    # v100opt P13: the q8_1 written by the sFNX read vs the caller's quantize, byte for byte (parity; no --selftest)
+    add_executable(hc_sfnx_q8_test src/kernels/hc_sfnx_q8_test.cu)
+    target_include_directories(hc_sfnx_q8_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(hc_sfnx_q8_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   endif()
   add_executable(gr_parity src/kernels/gr_parity.cpp)
   target_include_directories(gr_parity PRIVATE ${_strata_gpu_include_directories})
@@ -1085,6 +1284,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   # STRATA_ROUTE_RESIDENT's swap: the warp-per-token kernel against a scalar reference of the same semantics,
   # bitwise on the ids, the weights and the four counters (GPU, synthetic, no model)
+  # v100opt lagpu: standalone parity of the lookahead GPU kernels (lookahead_gpu_kernels.cuh) against an
+  # independent CPU fp64 reference: logits and top-K ids, K=10/32/64, rows 1..4, boundary shapes,
+  # adversarial inputs, determinism, plus the buffer-lifecycle/queue invariants (CPU-only part).
+  add_executable(lookahead_gpu_parity src/kernels/lookahead_gpu_parity.cu)
+  target_include_directories(lookahead_gpu_parity PRIVATE ${_strata_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(lookahead_gpu_parity PRIVATE ${_strata_gpu_runtime_target})
+  add_test(NAME lookahead_gpu_parity COMMAND lookahead_gpu_parity)
+  set_tests_properties(lookahead_gpu_parity PROPERTIES TIMEOUT 180)
   add_executable(route_resident_parity src/kernels/route_resident_parity.cu)
   target_include_directories(route_resident_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(route_resident_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})

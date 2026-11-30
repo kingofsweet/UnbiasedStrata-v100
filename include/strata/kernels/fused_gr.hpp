@@ -45,6 +45,7 @@ struct FusedGrArgs {
     /// bytes native_quantize_q8_1 would write); q8_cnt = n_embd / 32 zeroed counters owned by the caller (token 0's)
     uint8_t* q8_mixed = nullptr;
     unsigned* q8_cnt = nullptr;
+    void* q8_il = nullptr;   // v100opt P13: x_il (native_q8_1_il layout) for the sFNX read, or null
     /// STRATA_HC_Q8: non-null when w_down / w_up hold int8 codes (same [row][col] layout) with one fp32 scale per
     /// 32 contiguous values here ([row][col / 32]).  w_inject stays bf16.
     const float* s_down = nullptr;
@@ -59,6 +60,8 @@ void fused_gr_read(const FusedGrArgs& a, void* stream);
 /// reference rounding) of `n_blocks * 32` bf16 values on the device.
 /// The inverse for a path with no Q8 kernel: bf16 (round to nearest even) of d * q for `n_blocks` Q8_0 blocks.
 void fused_gr_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, void* stream);
+/// v100opt: the same, for a matrix converted in place to the sFNX layout (STRATA_HC_SFNX=1, hc_sfnx_convert)
+void fused_gr_dequant_q8s(const uint8_t* q8s, uint16_t* bf16, int64_t n_blocks, void* stream);
 void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks, void* stream);
 
 /// Plan v0.3 P6: the same read for up to 8 tokens that share the weights (a verify window): the weights are read

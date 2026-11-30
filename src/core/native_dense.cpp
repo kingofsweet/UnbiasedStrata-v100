@@ -3,6 +3,8 @@
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/hc_sfnx.hpp"
+#include <set>
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
@@ -37,6 +39,30 @@ uint64_t alloc_bytes(uint64_t bytes) {
     return bytes < kSmallAlloc ? bytes : (bytes + kAllocGranule - 1) / kAllocGranule * kAllocGranule;
 }
 int g_layer_lb = -1, g_layer_le = -1;   // set_layer_range; -1: every layer
+// v100opt TP (plan-tp-strata.md 4 bis): -1 = off; else this card keeps only its rows / inputs of each split matrix
+int g_tp_rank = -1;
+strata::core::NativeDense::TpGeom g_tp{};
+struct TpSpan { int64_t a, n; };
+// the spans of `name` this card keeps: output rows, or (in_cut) input columns; false = not split (whole on each card)
+bool tp_spans(const std::string& name, int64_t ne0, int64_t ne1, std::vector<TpSpan>& sp, bool& in_cut) {
+    sp.clear(); in_cut = false;
+    if (g_tp_rank < 0 || name.rfind("blk.", 0) != 0) return false;
+    const int64_t c = g_tp_rank, S = g_tp.s, kh = g_tp.hk / 2;
+    auto vgroups = [&](int64_t base, int64_t unit) {   // value head j pairs with key head j % hk
+        for (int64_t gi = 0; gi < g_tp.hv / g_tp.hk; ++gi) sp.push_back({base + (gi * g_tp.hk + c * kh) * unit, kh * unit});
+    };
+    if (name.ends_with(".attn_qkv.weight")) {
+        sp.push_back({c * kh * S, kh * S}); sp.push_back({g_tp.hk * S + c * kh * S, kh * S}); vgroups(2 * g_tp.hk * S, S);
+    } else if (name.ends_with(".attn_gate.weight")) vgroups(0, S);
+    else if (name.ends_with(".ssm_out.weight")) { vgroups(0, S); in_cut = true; }
+    else if (name.ends_with(".attn_q.weight")) { const int64_t h = g_tp.n_head / 2 * 2 * g_tp.head_dim; sp.push_back({c * h, h}); }
+    else if (name.ends_with(".attn_k.weight") || name.ends_with(".attn_v.weight")) { const int64_t h = g_tp.n_kv / 2 * g_tp.head_dim; sp.push_back({c * h, h}); }
+    else if (name.ends_with(".attn_output.weight")) { const int64_t h = g_tp.n_head / 2 * g_tp.head_dim; sp.push_back({c * h, h}); in_cut = true; }
+    else if (name.ends_with(".ffn_gate_shexp.weight") || name.ends_with(".ffn_up_shexp.weight")) sp.push_back({c * (ne1 / 2), ne1 / 2});
+    else if (name.ends_with(".ffn_down_shexp.weight")) { sp.push_back({c * (ne0 / 2), ne0 / 2}); in_cut = true; }
+    else return false;
+    return true;
+}
 bool in_range(const std::string& name) {
     if (g_layer_lb < 0 || name.rfind("blk.", 0) != 0) return true;
     const int l = std::atoi(name.c_str() + 4);
@@ -179,6 +205,8 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
 }
 
 void NativeDense::set_layer_range(int lb, int le) { g_layer_lb = lb; g_layer_le = le; }
+void NativeDense::set_tp_part(int rank, const TpGeom& geom) { g_tp_rank = rank; g_tp = geom; }
+int NativeDense::tp_rank() { return g_tp_rank; }
 // The byte walk `load` does for the layers [lb, le), without the allocations: the same filters in the same order,
 // reading the GGUF headers and the canonical table only, so it needs no device.  A later stage's projections are not
 // on the card when the split search prices that stage, and `load` runs one cudaMalloc per matrix (#1238).  The two
@@ -347,13 +375,52 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
+                // v100opt TP: keep only this card's rows / inputs (contiguous native rows, whole blocks)
+                std::vector<TpSpan> tp_sp; bool tp_in = false;
+                const bool tp_cut = tp_spans(tensor.name, ref.ne0, ref.ne1, tp_sp, tp_in);
+                std::vector<uint8_t> tp_host;
+                if (tp_cut) {
+                    int tbe = 0, tbb = 0;
+                    strata::block_geometry(tensor.type, tbe, tbb);
+                    const int64_t lim = tp_in ? ref.ne0 : ref.ne1;
+                    int64_t keep = 0;
+                    for (const auto& s : tp_sp) {
+                        if (s.n <= 0 || s.a < 0 || s.a + s.n > lim || (tp_in && (s.a % tbe || s.n % tbe))) {
+                            err = "native dense TP: span off the matrix or off a block boundary " + tensor.name; return false;
+                        }
+                        keep += s.n;
+                    }
+                    const auto* src = (const uint8_t*) gguf.tensor_data(tensor);
+                    const size_t row_b = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref.ne0, 1);
+                    if (!tp_in) {
+                        tp_host.resize((size_t) keep * row_b);
+                        size_t at = 0;
+                        for (const auto& s : tp_sp) { std::memcpy(tp_host.data() + at, src + (size_t) s.a * row_b, (size_t) s.n * row_b); at += (size_t) s.n * row_b; }
+                        ref.ne1 = keep;
+                    } else {
+                        const size_t keep_b = (size_t) (keep / tbe) * tbb;
+                        tp_host.resize((size_t) ref.ne1 * keep_b);
+                        for (int64_t r = 0; r < ref.ne1; ++r) {
+                            size_t at = (size_t) r * keep_b;
+                            for (const auto& s : tp_sp) {
+                                const size_t n_b = (size_t) (s.n / tbe) * tbb;
+                                std::memcpy(tp_host.data() + at, src + (size_t) r * row_b + (size_t) (s.a / tbe) * tbb, n_b);
+                                at += n_b;
+                            }
+                        }
+                        ref.ne0 = keep;
+                    }
+                    ref.elements = ref.ne0 * ref.ne1;
+                }
+
                 const auto bytes = strata::kernels::native_mmvq_weight_bytes(
                     tensor.type, (int) ref.ne0, (int) ref.ne1);
+                if (tp_cut && bytes != tp_host.size()) { err = "native dense TP: share size mismatch " + tensor.name; return false; }
                 void* allocation = nullptr;
                 auto status = cudaMalloc(&allocation, bytes);
                 DevicePtr data(allocation);
                 if (status == cudaSuccess)
-                    status = cudaMemcpy(data.get(), gguf.tensor_data(tensor), bytes, cudaMemcpyHostToDevice);
+                    status = cudaMemcpy(data.get(), tp_cut ? (const void*) tp_host.data() : gguf.tensor_data(tensor), bytes, cudaMemcpyHostToDevice);   // v100opt TP
                 if (status != cudaSuccess) {
                     err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
                 }
@@ -363,7 +430,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 // STRATA_Q8_PACKED=1: a second, packed copy of an eligible Q8_0 matrix for the decode MMVQ (the GGUF
                 // copy stays: the prompt path's GEMMs read it).
                 DevicePtr packed;
-                if (tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&   // the PLE has its own kernel
+                if (tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" && !tp_cut &&   // the PLE has its own kernel
                     strata::kernels::native_q8_0_packed_enabled() &&
                     strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1)) {
                     std::vector<uint8_t> host(bytes);
@@ -444,6 +511,16 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             if (made && (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess)) {
                 err = "native dense (STRATA_HC_Q8): quantizing the projections failed"; return false;
             }
+        }
+        if (hc_q8_env() && strata::kernels::hc_sfnx_enabled()) {   // STRATA_HC_SFNX=1: the Q8_0 copies in sFNX form, in place
+            static std::set<const void*> done;
+            for (auto& [name, ref] : table.table_) {
+                if (ref.hc_q8 == nullptr || done.count(ref.hc_q8) || !(name.ends_with("_down.weight") || name.ends_with("_up.weight"))) continue;
+                if ((uint64_t) ref.elements != (uint64_t) 320 * 10240) { err = "STRATA_HC_SFNX: unexpected shape " + name; return false; }
+                if (!strata::kernels::hc_sfnx_convert(const_cast<void*>(ref.hc_q8), (int64_t) ref.elements / 32, err)) return false;
+                done.insert(ref.hc_q8);
+            }
+            if (!strata::kernels::hc_sfnx_prepare(err)) return false;
         }
         if (hc_q8_env()) {   // the scratches of hc_bf16_view (rows without a bf16 copy), here and not on first use
             uint64_t elems = 0;
@@ -528,7 +605,10 @@ const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int 
     if (buf == nullptr) return nullptr;
     // the prompt path: the scratch may still be read by a GEMM another stream enqueued (batch serving: several slots' prompts)
     if (cls == 0 && g_hc_ev_set[dev][slot]) cudaStreamWaitEvent((cudaStream_t) stream, g_hc_ev[dev][slot], 0);
-    strata::kernels::fused_gr_dequant_q8_0((const uint8_t*) w.hc_q8, (uint16_t*) buf, w.elements / 32, stream);
+    if (strata::kernels::hc_sfnx_enabled())   // v100opt: hc_q8 is in the sFNX layout, same values
+        strata::kernels::fused_gr_dequant_q8s((const uint8_t*) w.hc_q8, (uint16_t*) buf, w.elements / 32, stream);
+    else
+        strata::kernels::fused_gr_dequant_q8_0((const uint8_t*) w.hc_q8, (uint16_t*) buf, w.elements / 32, stream);
     return (const uint16_t*) buf;
 }
 
@@ -539,3 +619,41 @@ void NativeDense::hc_bf16_release(void* stream, int slot, int cls) {
     g_hc_ev_set[dev][slot] = true;
 }
 } // namespace strata::core
+
+// v100opt TP: the small GDN arena tensors, regrouped per card (value head j pairs with key head j % hk)
+bool strata::core::NativeDense::tp_regroup_gdn(WeightTable& table, std::string& err) {
+    if (g_tp_rank < 0) return true;
+    const int64_t c = g_tp_rank, hk = g_tp.hk, kh = g_tp.hk / 2, S = g_tp.s, ng = g_tp.hv / g_tp.hk;
+    for (auto& [name, w] : table.table_) {
+        if (name.rfind("blk.", 0) != 0 || !in_range(name) || w.data == nullptr) continue;
+        const bool conv = name.ends_with(".ssm_conv1d.weight");
+        const bool head = name.ends_with(".ssm_alpha.weight") || name.ends_with(".ssm_beta.weight") ||
+                          name.ends_with(".ssm_dt.bias") || name.ends_with(".ssm_a");
+        if (!conv && !head) continue;
+        if (w.quantized() || w.elements <= 0 || w.bytes % (uint64_t) w.elements) { err = "native dense TP: unexpected small GDN tensor " + name; return false; }
+        const bool two_d = w.ne1 > 1;
+        const int64_t rows = two_d ? w.ne1 : w.elements;
+        const uint64_t row_b = (uint64_t) (w.elements / rows) * (w.bytes / (uint64_t) w.elements);
+        std::vector<TpSpan> sp;
+        auto vg = [&](int64_t base, int64_t unit) { for (int64_t gi = 0; gi < ng; ++gi) sp.push_back({base + (gi * hk + c * kh) * unit, kh * unit}); };
+        if (conv) { sp.push_back({c * kh * S, kh * S}); sp.push_back({hk * S + c * kh * S, kh * S}); vg(2 * hk * S, S); }
+        else vg(0, 1);
+        int64_t keep = 0;
+        for (const auto& s : sp) { if (s.a < 0 || s.a + s.n > rows) { err = "native dense TP: span off " + name; return false; } keep += s.n; }
+        void* p = nullptr;
+        if (cudaMalloc(&p, (size_t) keep * row_b) != cudaSuccess) { err = "native dense TP: alloc " + name; return false; }
+        weights_.push_back(p);
+        size_t at = 0;
+        for (const auto& s : sp) {
+            if (cudaMemcpy((uint8_t*) p + at, (const uint8_t*) w.data + (size_t) s.a * row_b, (size_t) s.n * row_b,
+                           cudaMemcpyDeviceToDevice) != cudaSuccess) { err = "native dense TP: copy " + name; return false; }
+            at += (size_t) s.n * row_b;
+        }
+        w.data = p;
+        if (two_d) w.ne1 = keep; else w.ne0 = keep;
+        w.elements = keep * (w.elements / rows);
+        w.bytes = (uint64_t) keep * row_b;
+        bytes_ += w.bytes;
+    }
+    return true;
+}

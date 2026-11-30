@@ -31,6 +31,14 @@ public:
     /// Layer split: load only blocks [lb, le) (every other `blk.N.` projection belongs to another GPU's stage; the
     /// PLE tensors are loaded everywhere).  Process-wide, read by the next `load`; (-1, -1) = all layers.
     static void set_layer_range(int lb, int le);
+    /// v100opt TP: this card's share (rank 0/1 of 2) of the GDN/QSA/shared-expert projections; rank -1 = off
+    struct TpGeom { int hk = 0, hv = 0, s = 0, n_head = 0, n_kv = 0, head_dim = 0; };
+    static void set_tp_part(int rank, const TpGeom& geom);
+    static int tp_rank();
+    /// v100opt TP: after `load`, this card's rows of the small GDN arena tensors (ssm_alpha / ssm_beta / ssm_dt.bias /
+    /// ssm_a by value head, ssm_conv1d by qkv channel) copied into a buffer of its own and the WeightRef repointed;
+    /// ssm_norm is shared by every head and stays. The full copy stays in the arena (a few tens of MiB).
+    bool tp_regroup_gdn(WeightTable& table, std::string& err);
     /// Layer split: the device bytes `load` would allocate for the matrices of layers [lb, le) - the same walk and
     /// filters, each matrix rounded up to the granule cudaMalloc backs it with - reading the GGUF headers and `table`
     /// only, so it allocates nothing and needs no device (#1238).  `table` must hold every tensor the shards carry.

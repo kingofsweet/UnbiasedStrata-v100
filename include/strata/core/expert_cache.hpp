@@ -37,6 +37,22 @@ namespace strata::core {
 /// in the two places that use it.
 inline constexpr int32_t kNotResident = -1;
 
+/// v100opt tpcpusplit (Option B): the whole-expert socket ownership rule, in ONE place so the cache's
+/// `cpu_owner` and the CPU-only parity bench compute the SAME thing and cannot drift apart.  By default
+/// each layer's experts are partitioned into contiguous per-socket blocks (`(expert * nodes) / n_expert`,
+/// e.g. 0..255 on node 0 and 256..511 on node 1) so the pinned expert arena and 2 MiB hugepages can be
+/// `mbind`'d cleanly in 2 contiguous half-layer ranges per layer (96 VMAs instead of 24,576).
+/// Set STRATA_CPU_OWNER_MOD=1 to restore round-robin `(layer * n_expert + expert) % nodes`.
+inline int expert_cpu_owner(int64_t layer, int64_t expert, int64_t n_expert, int nodes) {
+    if (nodes <= 0 || n_expert <= 0 || layer < 0 || expert < 0 || expert >= n_expert) return -1;
+    static const bool use_mod = [] {
+        const char* v = std::getenv("STRATA_CPU_OWNER_MOD");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (use_mod) return (int) ((layer * n_expert + expert) % (int64_t) nodes);
+    return (int) ((expert * (int64_t) nodes) / n_expert);
+}
+
 /// **THE STATIC RESIDENCY PLAN, READ BACK FROM THE FILE `tools/make_profile.py` WROTE.**
 ///
 /// `profile.bin` is `STRP`, then `version, n_layers, n_expert, slots, n_ranked`, then `n_ranked` `(layer,
@@ -155,7 +171,47 @@ public:
     /// Claims the next free slot for `(layer, expert)`.  Returns the slot, or `kNotResident` when the cache is
     /// full - **it never evicts**, because eviction policy is a measured question (`R4.1`'s LFU-decay vs LRU
     /// sweep) and a placeholder policy would set the hit rate that everything downstream is then sized against.
+    /// v100opt lavram: an expert already in flight as a PENDING read-ahead (reserved, H2D not landed) is NOT
+    /// admitted a second time and NOT double-written - `admit` returns `kNotResident` (a miss this dispatch) so
+    /// the pending copy is the only writer of that slot.  With the LA-VRAM arm off `pending_` is empty and this
+    /// guard is inert: byte-identical to the pre-lavram path.
     int32_t admit(int64_t layer, int64_t expert);
+
+    // ================= v100opt lavram: bounded pending read-ahead, publish only at arrival =================
+    // Opt-in STRATA_LA_VRAM=1 (default OFF: nothing below is called and the file's behaviour is unchanged).
+    // The state machine a normal `admit` lacks: `admit` PUBLISHES residency the moment it takes a slot, so a
+    // dispatch that reads `slot_of` before the H2D copy has arrived reads a not-yet-written slot.  Here a slot
+    // is RESERVED (`pending_`, residency_ still `kNotResident`), copied on a dedicated async stream with an
+    // event, and PUBLISHED (residency_ set, the existing `slot_of` mechanism) only when `land_pending` sees the
+    // event arrived.  No eviction/LRU in this milestone; slots are taken from the same cursor `admit` uses, so
+    // `reserve_pending` and `admit` can never both claim the slot.
+    static bool la_vram_enabled();               ///< reads STRATA_LA_VRAM once; default OFF
+    void set_la_cap(int64_t cap) { la_cap_ = cap > 0 ? cap : 0; }   ///< bounded in-flight list size
+    int64_t la_cap() const { return la_cap_; }
+    /// Reserve a FREE slot for `(layer, expert)`, mark it PENDING (residency_ untouched), copy `host_blob` into
+    /// it on the async LA stream and record an event.  Returns the reserved slot, or `kNotResident` on ANY
+    /// conflict: already resident, already pending, cap reached, no free slot in the layer's range, or a bad
+    /// blob/stream.  A `kNotResident` that was a real offer is counted as abandoned.
+    int32_t reserve_pending(int64_t layer, int64_t expert, const uint8_t* host_blob, std::string& err,
+                            int64_t bytes = 0);
+    /// Non-blocking landing pass for ONE layer: `cudaEventQuery` each pending entry whose target layer is
+    /// `layer`; if the event arrived, publish residency_ (so `slot_of` now returns it) and free the entry.
+    /// Never blocks, never reads a slot that has not landed.  Returns how many were published this pass; when
+    /// `out_experts` is given (capacity `out_cap`), the expert ids published are copied there so a caller can
+    /// count exactly which just-published experts a dispatch then served (`la_used`).
+    int32_t land_pending(int64_t layer, std::string& err, int32_t* out_experts = nullptr, int out_cap = 0);
+    bool has_pending(int64_t layer, int64_t expert) const;
+    /// Count landed read-ahead experts a dispatch then actually served from VRAM (the `used` counter).  The
+    /// caller (the dispatch arm) decides what counts: this method only advances the counter.
+    void note_la_used(int64_t n);
+    int64_t la_requested() const { return la_requested_; }   ///< offers that took a slot (reserve_pending ok)
+    int64_t la_issued() const { return la_issued_; }         ///< H2D copies actually launched
+    int64_t la_arrived() const { return la_arrived_; }       ///< landings observed (published residency_)
+    int64_t la_used() const { return la_used_; }             ///< landed entries a dispatch served
+    int64_t la_cancelled() const { return la_cancelled_; }   ///< offers abandoned (no slot / cap / conflict)
+    int64_t la_bytes() const { return la_bytes_; }           ///< bytes of the copies launched
+    /// Still-pending entries for a layer (a dispatch may abandon them: counted on `close`).
+    int64_t la_pending_now() const { return (int64_t) la_inflight_.size(); }
 
     /// Publish a same-layer replacement after its slot copy has completed.
     void replace(int64_t layer, int32_t old_expert, int32_t new_expert) {
@@ -163,6 +219,23 @@ public:
         residency_[(size_t) layer * n_expert_ + new_expert] = old;
         old = kNotResident;
     }
+
+    // ============ v100opt tparena: caller-side replacement (default OFF, inert) ============
+    // The cache still never evicts on its own (the measured question it refuses to pre-empt).  But a caller
+    // that HAS a policy (the TP tier's heat swap, modelled on `RemoteExpertOpt::adapt`: copy the new expert
+    // into the victim's slot, then `replace` to publish) needs the victim's slot to become claimable again.
+    // `release_slot` hands it to the per-layer reclaim list `land_pending`/`reserve_pending` already use, and
+    // `set_reclaim_admission(true)` lets a per-layer `admit` pop from that list before giving up.  With the
+    // flag off nothing calls either and `admit` is byte-identical to the pre-tparena path.
+    /// Free the slot `(layer, expert)` holds: residency becomes `kNotResident` and the slot joins this layer's
+    /// reclaim list.  False for an out-of-range pair, a non-resident pair, or a pair whose read-ahead is in
+    /// flight (`reserve_pending` owns it).  The slot's bytes stay stale until the caller fills them: the caller
+    /// must copy the replacement in BEFORE calling `replace`, exactly the `RemoteExpertOpt::adapt` order.
+    bool release_slot(int64_t layer, int32_t expert);
+    void set_reclaim_admission(bool on) { reclaim_admit_ = on; }
+    bool reclaim_admission() const { return reclaim_admit_; }
+    /// Slots released by `release_slot` (the swap arm's eviction counter for its report).
+    int64_t released() const { return released_; }
 
     /// **R4.2g: GIVE EACH LAYER ITS OWN SLOTS.  ROUND 328 MEASURED WHY THE GLOBAL FORM CANNOT WORK.**
     ///
@@ -184,6 +257,37 @@ public:
     bool per_layer_admission() const { return per_layer_; }
     /// The slot range layer `l` may admit into under per-layer admission.  Exposed so a test can check it.
     void layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const;
+
+    // ============ v100opt tpcpusplit (Option B): whole experts split across the two CPU sockets ============
+    // Opt-in STRATA_TP_CPU_SPLIT=1 (default OFF: nothing below is built and the file's behaviour is
+    // byte-identical to the pre-tpcpusplit cache).  The two sockets each own WHOLE experts in their own RAM
+    // (the plan's Option B: 'each CPU has whole experts in RAM; when an expert misses, the CPU that owns it
+    // computes it entirely; the result is then split for the two GPUs').  The cache answers WHICH socket owns
+    // a (layer, expert) so the CPU-miss dispatch runs on the owning socket instead of the default one.
+    // It is a residency-side ownership TABLE only: it changes no slot layout, no admit, no fill, no residency_
+    // publication - the slot machinery above is untouched.  Built lazily on the first cpu_owner() call, so the
+    // default OFF path (no cpu_owner call) allocates nothing and is unaffected.
+    static bool tpcpusplit_enabled();          ///< reads STRATA_TP_CPU_SPLIT once; default OFF
+    static int  tpcpusplit_nodes();            ///< sockets to spread over: STRATA_TP_CPU_NODES (1..64), default 2
+    /// The sockets this cache spreads experts over (0 when the option is OFF).
+    int cpu_nodes() const { return cpu_nodes_; }
+    /// Which socket computes this expert's CPU-miss (0..cpu_nodes()-1), or -1 when the option is OFF or the
+    /// indices are out of range.  A WHOLE expert lives on exactly one socket: its result rows are then split
+    /// between the two card halves downstream, never re-summed per card.
+    int cpu_owner(int64_t layer, int64_t expert);
+    /// How many experts of the table fall on `node` (0 when the option is OFF).  Exposed so a test can check the
+    /// distribution is balanced.
+    int64_t cpu_owned_experts(int node);
+    /// v100opt tpcpusplit: set the ownership-table dimensions WITHOUT allocating the VRAM arena, so a CPU-only
+    /// caller (a host parity bench, or a TP setup layer that needs owners before the tier) can ask `cpu_owner`
+    /// without `open()`.  Default OFF: a no-op (dims untouched, byte-identical).  On: only the ownership table is
+    /// sized (built lazily by `cpu_owner`); no cudaMalloc, no residency change.
+    void configure_ownership(int64_t n_layers, int64_t n_expert);
+
+    /// v100opt lavram: the dedicated LA copy stream (null until the first reserve_pending).  Handed out as void*
+    /// so a caller can pair a blob with `ExpertSource::note_async_read` (#1237: a pinned stage buffer must not
+    /// be recycled under an in-flight copy) without this header carrying a CUDA type.
+    void* la_stream() const { return la_stream_; }
 
     /// The device address of one slot.
     uint8_t* device_slot(int32_t slot);
@@ -266,6 +370,39 @@ private:
     std::vector<int32_t> layer_next_;   ///< [n_layers] -> that layer's next free slot
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
     int64_t admitted_ = 0;
+    // v100opt tparena (default OFF, inert): the reclaim-admission flag and the eviction counter of the
+    // caller-side swap policy (see release_slot).  reclaim_admit_ off = `admit` never pops a reclaim entry.
+    bool reclaim_admit_ = false;
+    int64_t released_ = 0;
+    // v100opt tpcpusplit (default OFF, inert): the whole-expert socket ownership table, built lazily on the
+    // first cpu_owner() call only when the option is on.  [n_layers * n_expert] -> 0..cpu_nodes_-1.  Empty and
+    // cpu_nodes_ == 0 while OFF, so the default path holds nothing extra and no behaviour changes.
+    std::vector<int32_t> cpu_owner_;    ///< [n_layers * n_expert] -> owning socket, or -1 while OFF
+    int cpu_nodes_ = 0;                 ///< sockets spread over (0: option OFF)
+    std::vector<int64_t> cpu_counts_;   ///< [cpu_nodes_] -> experts owned per socket (for the balance report)
+
+    // ================= v100opt lavram: the pending read-ahead state (default OFF, inert) =================
+    // `pending_` is the RESERVATION table (n_layers x n_expert: reserved slot or kNotResident).  While an entry
+    // is pending its `residency_` cell stays kNotResident - that is the whole point: `slot_of` cannot name a slot
+    // whose H2D copy has not arrived.  On landing the entry is PUBLISHED: residency_[at] = slot, pending_[at] =
+    // kNotResident - through the existing `slot_of` mechanism, no second publication path.
+    struct LaInFlight {
+        int64_t layer;
+        int64_t expert;
+        int32_t slot;
+        void* event;      // a cudaEvent_t; void* so this header keeps carrying no CUDA type
+    };
+    std::vector<int32_t> pending_;               // [n_layers * n_expert] -> reserved slot or kNotResident
+    std::vector<LaInFlight> la_inflight_;        // the bounded in-flight list (size <= la_cap_)
+    std::vector<std::vector<int32_t>> la_reclaim_;  // per-layer: slots freed when a pending copy was cancelled
+    void* la_stream_ = nullptr;                  // the dedicated LA copy stream, created lazily (void*: no CUDA type here)
+    int64_t la_cap_ = 8;                         // the bounded in-flight list (this milestone's K)
+    int64_t la_requested_ = 0;                   ///< offers that took a slot
+    int64_t la_issued_ = 0;                      ///< H2D copies actually launched
+    int64_t la_arrived_ = 0;                     ///< copies whose arrival was observed (residency_ published)
+    int64_t la_used_ = 0;                        ///< landed entries a dispatch then served
+    int64_t la_cancelled_ = 0;                   ///< offers abandoned: no slot, cap reached, or a publication conflict
+    int64_t la_bytes_ = 0;                       ///< bytes of the launched copies
 };
 
 }  // namespace strata::core

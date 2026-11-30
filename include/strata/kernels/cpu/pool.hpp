@@ -152,7 +152,10 @@ public:
     /// threads on six cores. `false` is the A/B arm and exists so the change is measurable rather than
     /// asserted - the counter it moves is `pool phases ... drain`, which is host-side and needs no profiler.
     explicit ExpertPool(int n_workers = 0, bool pin = true, bool host_works = true,
-                        PoolAffinity affinity = PoolAffinity::All, int tasks = 0);
+                        PoolAffinity affinity = PoolAffinity::All, int tasks = 0, int numa_node = -1);
+    /// v100opt tpcpusplit2: the logical CPUs this pool's workers are pinned to (empty when not pinned).  A test
+    /// checks a node-pinned pool sits only on that node's CPUs.  No behaviour change for an unpinned pool.
+    std::vector<int> pinned_cpus() const { return topo_.worker_cores; }
     /// Batched row phases: 0 keeps three tasks per participating thread; explicit counts are capped by rows.
     static constexpr int kMaxTasks = 4096;
     /// The watchdog's view of the pool (issue #31): the batch, the counters, every thread's state.

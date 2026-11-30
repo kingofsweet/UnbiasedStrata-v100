@@ -908,9 +908,11 @@ bool Gemm::rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 #endif
 
 bool Gemm::bf16_converts_x() const {
-#if defined(__HIPCC__) || defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(__HIPCC__)
     return false;
 #else
+    // Volta (sm_70) uses bf16_path() == 1 (FP16 TC) even when built with STRATA_EXPERIMENTAL_SM60=1;
+    // Pascal (sm_60/61) uses bf16_path() == 2 (FP32), so checking == 1 handles both accurately.
     return bf16_path() == 1;
 #endif
 }

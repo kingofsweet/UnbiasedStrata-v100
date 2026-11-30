@@ -27,7 +27,9 @@
 #include "strata/core/hit_hook.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
+#include "strata/core/la_ingraph.hpp"   // v100opt laingraph: ExpertDispatch's in-graph predictor pointer
 #include <algorithm>
+
 #include <cmath>
 #include <atomic>
 #include <cstdint>
@@ -251,6 +253,7 @@ protected:
 /// source to `warm` the rest, so their pages are on the way while layer l computes.  A prediction only warms pages:
 /// it never changes which experts are computed or how.
 struct ForesightSwap;
+class LookaheadGpu;
 class RouterLookahead {
 public:
     RouterLookahead() = default;
@@ -264,9 +267,158 @@ public:
     /// (ForesightSwap::predict), which copies them to VRAM ahead of the layer.  nullptr detaches it (waits for a
     /// prediction in progress), so the swap space can be destroyed first.
     void set_foresight(ForesightSwap* fs);
+    /// v100opt fsm3 (M3 -> Foresight connection): arm the async predictor's Foresight publishing, the same
+    /// STRATA_FS_AHEAD the sync predictor is fed by (generate.cpp's fs_ahead: the swap exists and the variable
+    /// is not 0).  OFF (the default, and everything before this patch) keeps run_async() exactly as bin-fsm3 /
+    /// bin-lagpu3 wrote it: it never contacts fs_ and issues no predicted copy.  A no-op on the sync path,
+    /// which already consults fs_ exactly as before.
+    void set_foresight_ahead(bool on) { fs_predict_ = on; }
+    bool foresight_ahead() const { return fs_predict_; }
+    /// Foresight publishes in flight (under mu_): set_foresight(nullptr) waits for them, and a job that is
+    /// processed after a detach returned sees fs_ null and issues none.
+    int64_t foresight_active();   ///< takes mu_ (mu_ is not mutable): call on a live object, never from a const context
     /// Layer `layer`'s MoE input for `n_tok` tokens (host floats): predict and warm layer + 1.  Never waits: a
     /// prediction still running for an earlier layer makes this one skip.
     void submit(int64_t layer, const float* x, int64_t n_tok, const int32_t* host_res);
+    /// v100opt lagpu (STRATA_LOOKAHEAD_GPU=1, opt-in): the predictor's router dot runs on the GPU (see
+    /// strata/core/lookahead_gpu.hpp).  The top-k, warm, votes and stats semantics stay the CPU's; the CPU dot is
+    /// skipped when a GPU prediction completes and recomputed on a fallback.  nullptr (the default) leaves the
+    /// CPU path byte-identical.  The GPU path never contacts the Foresight swap space.
+    void set_gpu(LookaheadGpu* lg);
+    bool gpu_on() const { return la_gpu_.load(std::memory_order_relaxed) != nullptr; }
+    /// Upload one layer's router (BF16 bits from a DEVICE pointer) for the GPU path.  No-op without set_gpu.
+    bool set_gpu_router(int layer, const void* dev_bits, uint64_t bytes, std::string& err);
+    int64_t gpu_predicted() const { return gpu_pred_.load(std::memory_order_relaxed); }
+    int64_t gpu_fallback() const { return gpu_fb_.load(std::memory_order_relaxed); }
+    /// v100opt lagpu2 (spec-gpu-lookahead-m2): ask the GPU predictor for the device top-k of
+    /// `kmax` ids per token (la_topk_d_kernel, value desc, id asc).  Above the device kernel's
+    /// bound (64) the predictor keeps the M1 path (full logits + its own partial_sort).  OFF by
+    /// default: the predictor answers exactly as bin-lagpu did.
+    void set_gpu_topk(int kmax, bool on) { gpu_topk_ = on && kmax >= 1 && kmax <= 64; gpu_topk_k_ = gpu_topk_ ? kmax : 0; }
+    bool gpu_topk_on() const { return gpu_topk_; }
+    int gpu_topk_k() const { return gpu_topk_k_; }
+    /// v100opt lagpu3 (spec-gpu-lookahead-m3, STRATA_LOOKAHEAD_GPU_ASYNC=1, opt-in, default OFF): the
+    /// predictor thread submits the M1 GEMV/logits transfers to the GPU ring and collects them with
+    /// cudaEventQuery - no blocking event wait anywhere in the predictor.  submit() feeds a bounded job
+    /// queue (LA_JOBQ) instead of the single pending slot: a full queue is a counted drop, the dispatch
+    /// never waits.  OFF: submit() and run() are the M1/M2 code, exactly as bin-lagpu/bin-lagpu2.
+    void set_gpu_async(bool on) { la_async_ = on; }
+    bool gpu_async_on() const { return la_async_; }
+    /// v100opt lahorizons (spec-lookahead-horizons, STRATA_LOOKAHEAD_HORIZONS=<h1,h2,...>, default OFF):
+    /// on the M3 async path ONLY, submit() also hands the predictor one MEASUREMENT job per valid target
+    /// layer L+H, using routers_[L+H] (the TARGET router, never L+1 relabeled) and the target layer's
+    /// host_res filtering.  Measurement only: routing, top-k selection and token selection are never
+    /// touched; nothing here contacts Foresight, copies an expert, or gates a prediction.  Unset/0/invalid:
+    /// no horizon job is ever enqueued and submit()/run_async() behave exactly as bin-lagpu3.  Valid
+    /// horizons are 2..LA_MAX_HORIZON, deduped and sorted; an invalid list turns horizons off.
+    static const int LA_MAX_HORIZON = 8;
+    void set_horizons(std::vector<int> hs);
+    const std::vector<int>& horizons() const { return horizons_; }
+    bool horizons_on() const { return !horizons_.empty(); }
+    /// v100opt latiming (spec-lookahead-l1-timing, STRATA_LOOKAHEAD_TIMING=1, default OFF): measure the
+    /// NORMAL l+1 prediction (f.horizon == 0) only.  No horizon job is ever enqueued (horizons_ stays
+    /// empty), no second GPU request is made, no copy-ahead exists: the l+1 job that submit() already
+    /// collected is classified AT PUBLISH TIME against the layer clock, exactly as a horizon job is.
+    /// Reuses la_layer_clock_/la_clock_tick_/hmask_/hp_*/hcount_ with ONE slot appended after the horizon
+    /// slots (timing_slot()).  OFF: nothing is allocated and every path equals bin-lagpu3.
+    void set_timing(bool on) { timing_ = on; }
+    bool timing_on() const { return timing_; }
+    int timing_slot() const { return ht_slot_; }
+    /// Real wall time submit->publish of the l+1 timing slot, in microseconds: exact per-publication
+    /// deltas, summed/maxed plus 8 distribution buckets.  The diag submit->stamp average is NOT a
+    /// criterion and is not used here (the spec flags it as incoherent).
+    uint64_t timing_wall_us_sum() const { return tl_wall_us_sum_.load(std::memory_order_relaxed); }
+    uint64_t timing_wall_us_max() const { return tl_wall_us_max_.load(std::memory_order_relaxed); }
+    uint64_t timing_wall_bucket(int i) const {
+        return (i >= 0 && i < 8) ? tl_wall_bucket_[i].load(std::memory_order_relaxed) : 0;
+    }
+    /// The independent per-layer diagnostic clock (this test has no swap, so it is NOT Foresight's
+    /// card_at_layer).  la_layer_clock_ is bumped, monotone per card, at the real dispatch point of every
+    /// layer (expert_pool_dispatch_multi calls dispatch_clock).  It is the clock that decides whether a
+    /// prediction arrived before its target layer was dispatched.  la_clock_get(layer) reads it; the pure
+    /// classify_publish() maps clocks to a verdict used by the CPU tests and the runtime (no Foresight).
+    void dispatch_clock(int64_t layer);
+    uint64_t la_clock_get(int64_t layer) const;
+    static const int LA_VER_DICTATED = 0;            ///< sub_clock > target dispatch: impossible
+    static const int LA_VER_LATE = 1;                ///< published before target dispatch but after sub_clock window
+    static const int LA_VER_BEFORE_TARGET = 2;       ///< published <= target dispatch and target not yet dispatched
+    static const int LA_VER_STALE_AT_PUBLISH = 3;    ///< published strictly after the target layer dispatched
+    static const int LA_VER_NO_TARGET_DISPATCH = 4;  ///< target layer never dispatched yet
+    /// Pure, thread-safe classification of one publication against the layer clock.
+    /// sub_clock: the layer-clock reading the dispatch had when it handed the job in.
+    /// pub_clock: the layer-clock reading when the predictor stamped the prediction.
+    /// target_clock: la_clock_get(target) observed at score time (0 = never dispatched).
+    /// Returns a LA_VER_* verdict.
+    static int classify_publish(uint64_t sub_clock, uint64_t pub_clock, uint64_t target_clock);
+    /// Horizon publication verdict counters (per horizon index into horizons()).
+    struct HorizonCounters {
+        std::atomic<uint64_t> submitted{0}, jobdrop{0}, ringdrop{0}, collected{0}, expired{0};
+        std::atomic<uint64_t> before_target{0}, late{0}, stale_at_publish{0}, no_target_dispatch{0};
+        std::atomic<uint64_t> pub_us_sum{0}, pub_us_max{0};     // pub_clock - sub_clock in clock ticks
+        std::atomic<uint64_t> lag_layers_sum{0}, lag_layers_max{0};  // target-dispatch - sub_clock, late/stale only
+        std::atomic<uint64_t> recall_hit{0}, recall_actual{0};  // top-32 hit vs real non-resident at target
+        std::atomic<uint64_t> nonresid_hit{0}, nonresid_actual{0};
+        std::atomic<uint64_t> full_cover{0};                    // targets where top-32 covered ALL needed non-residents
+        std::atomic<uint64_t> score_seen{0};                    // target layers scored against this horizon
+        HorizonCounters() = default;
+        HorizonCounters(const HorizonCounters&) = delete;
+        HorizonCounters& operator=(const HorizonCounters&) = delete;
+        HorizonCounters(HorizonCounters&& o) noexcept
+            : submitted(o.submitted.load(std::memory_order_relaxed)), jobdrop(o.jobdrop.load(std::memory_order_relaxed)),
+              ringdrop(o.ringdrop.load(std::memory_order_relaxed)), collected(o.collected.load(std::memory_order_relaxed)),
+              expired(o.expired.load(std::memory_order_relaxed)), before_target(o.before_target.load(std::memory_order_relaxed)),
+              late(o.late.load(std::memory_order_relaxed)), stale_at_publish(o.stale_at_publish.load(std::memory_order_relaxed)),
+              no_target_dispatch(o.no_target_dispatch.load(std::memory_order_relaxed)), pub_us_sum(o.pub_us_sum.load(std::memory_order_relaxed)),
+              pub_us_max(o.pub_us_max.load(std::memory_order_relaxed)), lag_layers_sum(o.lag_layers_sum.load(std::memory_order_relaxed)),
+              lag_layers_max(o.lag_layers_max.load(std::memory_order_relaxed)), recall_hit(o.recall_hit.load(std::memory_order_relaxed)),
+              recall_actual(o.recall_actual.load(std::memory_order_relaxed)), nonresid_hit(o.nonresid_hit.load(std::memory_order_relaxed)),
+              nonresid_actual(o.nonresid_actual.load(std::memory_order_relaxed)), full_cover(o.full_cover.load(std::memory_order_relaxed)),
+              score_seen(o.score_seen.load(std::memory_order_relaxed)) {}
+        HorizonCounters& operator=(HorizonCounters&& o) noexcept {
+            submitted.store(o.submitted.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            jobdrop.store(o.jobdrop.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            ringdrop.store(o.ringdrop.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            collected.store(o.collected.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            expired.store(o.expired.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            before_target.store(o.before_target.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            late.store(o.late.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            stale_at_publish.store(o.stale_at_publish.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            no_target_dispatch.store(o.no_target_dispatch.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            pub_us_sum.store(o.pub_us_sum.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            pub_us_max.store(o.pub_us_max.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            lag_layers_sum.store(o.lag_layers_sum.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            lag_layers_max.store(o.lag_layers_max.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            recall_hit.store(o.recall_hit.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            recall_actual.store(o.recall_actual.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            nonresid_hit.store(o.nonresid_hit.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            nonresid_actual.store(o.nonresid_actual.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            full_cover.store(o.full_cover.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            score_seen.store(o.score_seen.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            return *this;
+        }
+    };
+
+    const std::vector<HorizonCounters>& horizon_counters() const { return hcount_; }
+    /// async job-queue drops (the queue was full - never a blocked dispatch)
+    int64_t async_job_drops() const { return async_drops_.load(std::memory_order_relaxed); }
+    int async_queue_depth_max() const { return aq_depth_max_; }
+    /// async requests consumed late (their window's generation had moved on): they still warm and still
+    /// stamp exactly as a late M1 prediction does, but they are never counted as an on-time prediction.
+    int64_t async_expired() const { return async_expired_.load(std::memory_order_relaxed); }
+    int64_t async_collected() const { return async_collected_.load(std::memory_order_relaxed); }
+    /// STRATA_LOOKAHEAD_PHASE=1 (measurement only; spec study items 1-3): time the CPU work of a
+    /// window (dot, top-k sorts, votes, warm) and report the queue: refused submits (the predictor
+    /// was busy - never a blocked dispatch), the deepest backlog, the age of the oldest pending
+    /// submit when the predictor took it, and drops.
+    void set_phase(bool on) { phase_ = on; }
+    int64_t phase_dot_us() const { return ph_dot_us_.load(std::memory_order_relaxed); }
+    int64_t phase_topk_us() const { return ph_topk_us_.load(std::memory_order_relaxed); }
+    int64_t phase_votes_us() const { return ph_votes_us_.load(std::memory_order_relaxed); }
+    int64_t phase_warm_us() const { return ph_warm_us_.load(std::memory_order_relaxed); }
+    int64_t would_block() const { return skipped_.load(std::memory_order_relaxed); }
+    int64_t dropped() const { return dropped_.load(std::memory_order_relaxed); }
+    int queue_depth_max() const { return q_depth_max_; }
+    int64_t oldest_age_us() const { return q_age_us_.load(std::memory_order_relaxed); }
     /// STRATA_IO_PREFETCH_DEPTH: how many layers ahead of `layer` are predicted and warmed (default 1, the next layer).
     /// A deeper one predicts layer + j from layer's input, which is less exact the further it looks.
     void set_depth(int d) { depth_ = d < 1 ? 1 : d > 4 ? 4 : d; }
@@ -283,6 +435,99 @@ public:
 
 private:
     void run();
+    void run_async();   // v100opt lagpu3: the same window work driven by submit_async/collect_ready instead of a blocking event wait
+    /// v100opt lagpu3d: one bounded diagnostic line (STRATA_LOOKAHEAD_DIAG=<N>).  Called from stats_score
+    /// only, on the dispatch thread, every diag_n_ gate checks - never from the predictor, never under mu_.
+    void diag_report(int64_t layer);
+    /// v100opt lagpu3: one submitted job (the dispatch's copy, under mu_; a full queue is a counted drop).
+    struct Job {
+        int64_t layer = -1, nt = 0;               // the prediction target (layer + 1 at submit)
+        std::vector<float> x;                     // the rows the predictor carries (nt * n_embd)
+        const int32_t* host_res = nullptr;
+        uint64_t sub_gen = 0;                     // the generation the submit belongs to (staleness check)
+        int64_t sub_ns = 0;                       // steady_clock ns when the dispatch handed it in
+        // v100opt lahorizons: 0 = the normal l+1 job (measurement-neutral, as bin-lagpu3).  >0 = a horizon
+        // measurement job for target layer L+H; sub_clock is la_layer_clock_ read at submit (the clock the
+        // dispatch had), used only for the before-target/late classification and never for a decision.
+        uint64_t sub_clock = 0;
+        int horizon = 0;                          // 0 or one of horizons_ (2..8)
+    };
+    static const int LA_JOBQ = 8;                 // bounded job queue (the GPU ring is 8 slots; never deeper)
+    bool la_async_ = false;                       ///< set by set_gpu_async only (start-up, before predictions flow)
+    Job jobs_[LA_JOBQ];                           // ring [jq_head, jq_head + jq_n) mod LA_JOBQ, under mu_
+    int jq_head = 0, jq_n = 0;                    ///< under mu_
+    std::atomic<int64_t> async_drops_{0};         ///< submits refused by a full job queue (never a block)
+    std::atomic<int64_t> async_expired_{0};       ///< consumed late (generation moved on): stats keep them as late
+    std::atomic<int64_t> async_collected_{0};     ///< slots collected with logits copied out
+    /// v100opt lagpu3d (spec-gpu-lookahead-m3 diagnostic, STRATA_LOOKAHEAD_DIAG=<N>, measurement only,
+    /// default OFF = 0): a bounded periodic view of the async path, printed from stats_score - a path the
+    /// serve-mode dispatch really runs (generate.cpp's final summary is not reached in serve-mode, so the
+    /// async counters are otherwise unobservable).  Every field is a counter; nothing read here feeds a
+    /// decision, and with the variable unset no line is printed and no branch is taken.
+    int64_t diag_n_ = 0;                              ///< 0 = off; otherwise one line every diag_n_ gate checks
+    // Atomic because the gate counters are not known to belong to one thread: with --pipeline-windows 2 the
+    // two overlapping windows share one ExpertDispatch and one RouterLookahead (generate.cpp:8983 copies the
+    // SplitDrive, its base is the same Drive), so two window dispatches can score layers while the other runs.
+    // The pre-existing st_layers_/st_nopred_ have the same exposure and are left as they are.
+    std::atomic<uint64_t> diag_calls_{0};             ///< gate checks seen
+    std::atomic<uint64_t> diag_gate_hit_{0};          ///< pstamp_[layer] == gen_ + 1 (scored)
+    std::atomic<uint64_t> diag_gate_none_{0};         ///< pstamp_[layer] == 0: this layer was never stamped
+    std::atomic<uint64_t> diag_gate_old_{0};          ///< 0 < pstamp_[layer] < gen_ + 1: stamped, earlier window
+    std::atomic<uint64_t> diag_gate_ahead_{0};        ///< pstamp_[layer] > gen_ + 1
+    std::atomic<int64_t> diag_stats_on_{0};           ///< 1 once enable_stats ran (the stats path is armed)
+    std::atomic<int64_t> diag_async_on_{0};           ///< 1 while run_async is the predictor's loop
+    std::atomic<int64_t> diag_disp_{0};               ///< submits the async job queue accepted
+    std::atomic<int64_t> diag_jobdrop_{0};            ///< submits refused by a full job queue (never a block)
+    std::atomic<int64_t> diag_sub_{0};                ///< jobs the predictor handed to the GPU ring
+    std::atomic<int64_t> diag_ringdrop_{0};           ///< ring-full refusals seen by the predictor
+    std::atomic<int64_t> diag_col_{0};                ///< slots collected with their logits copied out
+    std::atomic<int64_t> diag_exp_{0};                ///< collected late (the window's generation moved on)
+    std::atomic<int64_t> diag_pub_us_max_{0};         ///< longest submit-to-stamp latency (us)
+    std::atomic<int64_t> diag_pub_n_{0};              ///< predictions whose stamp was written (GPU or CPU fallback)
+    std::atomic<int64_t> diag_pub_us_sum_{0};         ///< summed submit-to-stamp latency (us)
+    std::atomic<int64_t> diag_probe_us_max_{0};       ///< longest probe the predictor actually slept (us)
+    std::atomic<int64_t> diag_probe_n_{0};            ///< probes taken (a head not ready at drain time)
+    std::atomic<uint64_t> diag_subgen_{0};            ///< sub_gen of the last stamp written
+    std::atomic<int64_t> diag_pub_layer_{-1};         ///< layer of the last stamp written
+    std::atomic<int64_t> diag_inflight_{0};           ///< ring slots in flight at the last report
+    /// v100opt lagpu3d: the predictor's bounded probe wait in microseconds (STRATA_LOOKAHEAD_PROBE_US).
+    /// It is the loop's poll period, and it is what decides how soon a finished request can be published -
+    /// the gate is the exact equality pstamp_[layer] == gen_ + 1, so a stamp that appears after the dispatch
+    /// visited that layer can never be used again.  The dispatch reaches a prediction's target layer about
+    /// 0.44 ms after handing it in (M1: 20.5-21.9 ms per window over the ~47 scored layers), so this wait
+    /// has to stay well inside that step: the shipped 2000 us is ~4-5 layers too slow.  Default is now 100;
+    /// STRATA_LOOKAHEAD_PROBE_US=2000 reproduces the previous pacing for an A/B on the same binary.
+    /// Only run_async uses it: run() (M1/M2, the default) never polls.
+    int probe_wait_us_ = 100;
+    // The async probe's own timer (run_async only): waiting here never holds mu_, so submit() is never
+    // blocked while the predictor polls an event that has not landed.
+    std::mutex probe_mu_;
+    std::condition_variable probe_cv_;
+    int aq_depth_max_ = 0;                        ///< the deepest async backlog seen (under mu_)
+    /// v100opt lahorizons (measurement-only state; default OFF leaves every one of these empty/zero and no
+    /// branch around them is taken).  horizons_ is set once at startup before predictions flow.
+    std::vector<int> horizons_;                     ///< deduped sorted 2..8 targets, or empty (OFF)
+    std::unique_ptr<std::atomic<uint64_t>[]> la_layer_clock_;  ///< [layer]: monotone dispatch-clock per layer
+    std::vector<HorizonCounters> hcount_;           ///< [horizon index], published by the predictor, read by tests
+    /// Horizon top-32 masks: hmask_[layer][hidx][w] = bitset of the target's predicted top-32 non-residents,
+    /// stamped by the predictor thread, read by stats_score on the dispatch thread.  Never touches the
+    /// existing l+1 pmask_/pstamp_ reference.  Alloc size n_layers * nh * words_, 0 when horizons off.
+    std::unique_ptr<std::atomic<uint64_t>[]> hmask_;
+    int hwords_ = 0;                               ///< words per mask (= words_ when stats on)
+    std::unique_ptr<std::atomic<uint64_t>[]> hp_pubclock_;
+    std::unique_ptr<std::atomic<uint64_t>[]> hp_subclock_;
+    std::unique_ptr<std::atomic<int32_t>[]>  hp_verdict_;
+    static const int LA_HORIZON_TOP = 32;          ///< the top-N the horizon masks record (spec top32)
+    // la_clock_size_ is the layer count the clock array holds; la_clock_tick_ is the monotone global tick
+    // the dispatch thread advances on every dispatch_clock() call (never read by a decision path).
+    int64_t la_clock_size_ = 0;                    ///< 0 = no clock allocated (horizons off / stats off)
+    uint64_t la_clock_tick_ = 0;                   ///< monotone, written only on the dispatch thread
+    // v100opt latiming: the normal l+1 measurement (STRATA_LOOKAHEAD_TIMING=1).  ht_slot_ is the hcount_ /
+    // hmask_ / hp_* index of the l+1 slot (== horizons_.size(), i.e. appended AFTER any horizon slots).
+    bool timing_ = false;                           ///< arm the l+1 timing slot (no horizon job is added)
+    int ht_slot_ = -1;                              ///< hcount_ index of the l+1 slot; -1 = not armed
+    std::atomic<uint64_t> tl_wall_us_sum_{0}, tl_wall_us_max_{0};   ///< submit->publish wall time, microseconds
+    std::atomic<uint64_t> tl_wall_bucket_[8];                       ///< 8 log2-ish buckets, see run_async()
     std::vector<std::vector<uint16_t>> routers_;
     int64_t n_embd_ = 0, n_expert_ = 0;
     int k_ = 10;
@@ -295,7 +540,24 @@ private:
     int64_t layer_ = -1, n_tok_ = 0;
     const int32_t* host_res_ = nullptr;
     uint64_t sub_gen_ = 0;
+    int64_t sub_ns_ = 0;                               ///< when the pending submit was handed in (under mu_)
     ForesightSwap* fs_ = nullptr;                   ///< (under mu_)
+    bool fs_predict_ = false;                       ///< v100opt fsm3: run_async() may publish predictions to fs_ (set_foresight_ahead)
+    int fs_active_ = 0;                             ///< predicts in flight (under mu_), see set_foresight / run_async
+    // v100opt fsmin: a lock-free mirror of the swap's minimal knobs, copied in set_foresight().  The predictor's
+    // per-token loop reads them every window; reading fs_ directly there would need its own lock.  Default OFF.
+    bool fs_min_on_ = false;
+    int fs_min_ranks_ = 2;
+    int fs_min_per_layer_ = 2;
+    std::atomic<LookaheadGpu*> la_gpu_{nullptr};    ///< v100opt lagpu: null = the CPU path, as before (set once at start-up)
+    std::atomic<int64_t> gpu_pred_{0}, gpu_fb_{0};  ///< GPU completions, predictions answered on the CPU
+    bool gpu_topk_ = false;                          ///< v100opt lagpu2: the device top-k answers the ids
+    int gpu_topk_k_ = 0;                             ///< its kmax (<= 64, the device kernel's bound)
+    bool phase_ = false;                             ///< STRATA_LOOKAHEAD_PHASE=1
+    std::atomic<int64_t> ph_dot_us_{0}, ph_topk_us_{0}, ph_votes_us_{0}, ph_warm_us_{0};
+    std::atomic<int64_t> dropped_{0};                ///< submits this predictor refused (it was busy)
+    int q_depth_max_ = 0;                            ///< the deepest backlog observed (under mu_)
+    std::atomic<int64_t> q_age_us_{0};               ///< the age of the oldest pending submit when taken
     std::vector<float> x_;
     std::atomic<int64_t> predicted_{0}, skipped_{0};
     std::atomic<uint64_t> busy_us_{0};
@@ -439,6 +701,13 @@ struct ExpertDispatch {
     strata::kernels::cpu::ExpertPool* pool = nullptr;
     ExpertSource* src = nullptr;
     RouterLookahead* lookahead = nullptr;   ///< CS-T: warms the next layer's predicted file-tier experts
+    /// v100opt laingraph (spec-la-ingraph, STRATA_LA_INGRAPH=1, default OFF): the verify window's in-graph
+    /// predictor (its mapped ids/stamps table, its monotone window epoch and its counters), set by the driver
+    /// from the Verifier that launched this window.  At the dispatch point the counters classify, for this
+    /// very window, whether layer l+1 and l+2 already hold a prediction: a read of mapped memory, never a
+    /// wait, never a decision.  Null (the default) leaves the dispatch exactly as bin-latiming wrote it.
+    LaIngraph* la = nullptr;
+
     RemoteExperts* remote[3] = {}; ///< optional CUDA1..3 tiers for otherwise CPU-served rows
     int remote_count = 0;
     int64_t n_expert = strata::kernels::cpu::NE;
@@ -550,6 +819,52 @@ struct ExpertDispatch {
     std::vector<uint8_t> nact_multi;
     std::vector<strata::kernels::cpu::ExpertJobMulti> jobs_multi;
     std::vector<int16_t> job_of;
+    // ============ v100opt tpcpusplit2 (Option B, default OFF, inert) ============
+    // When STRATA_TP_CPU_SPLIT=1 the driver sets tp_cpu_split, points pool_b at a SECOND ExpertPool whose
+    // workers are pinned to the other CPU socket, and sizes the cache's ownership table (configure_ownership).
+    // A miss is then computed entirely on the socket that owns the whole expert, and its result rows are the
+    // expert's contribution each card gets.  OFF: pool_b is null, tp_cpu_split false, job_owner unused - the
+    // dispatch below runs its original single-pool path byte for byte.
+    strata::kernels::cpu::ExpertPool* pool_b = nullptr;   ///< the second socket's pool (null = OFF)
+    bool tp_cpu_split = false;                              ///< dispatch routes each miss to its owning socket
+    int cpu_nodes = 0;                                      ///< sockets spread over (0 = OFF)
+    std::vector<int16_t> job_owner;                         ///< [job] -> owning socket, filled only when ON
+    // ============ v100opt tprealcache (default OFF, inert) ============
+    // The serving TP harness gives BOTH ranks the same residency plan of the real cache, but only rank 0 owns the
+    // CPU share of a whole-expert miss: the TP design adds a whole expert contributed by the CPU on one card and
+    // nothing on the other, because the two halves are merged by tp_ring_sum (see plan-tp-strata.md, rule 4 and
+    // the per-poste table).  A rank with tp_no_cpu_share therefore publishes the identical GPU plan (the plan
+    // block is untouched, so both cards' resident groups match byte for byte), zeroes the miss rows and runs no
+    // CPU job: the expert reaches the merged sum exactly once.  OFF: the flag is false, the counters below stay 0,
+    // and the dispatch runs its original path byte for byte.
+    bool tp_no_cpu_share = false;                            ///< this card publishes the plan and computes no CPU share
+    /// The NUMA proof lines: whole-expert miss jobs actually taken by each socket-pinned pool.
+    int64_t tp_jobs_node0 = 0;   ///< miss jobs run by pool (socket 0) in the split dispatch
+    int64_t tp_jobs_node1 = 0;   ///< miss jobs run by pool_b (socket 1) in the split dispatch
+    // v100opt pnfix (armed split only): the split block's own wall clock, per socket, plus how many verify
+    // windows it ran at all.  A `pool` line says where ONE pool's time went; it cannot show whether a second
+    // pool added a second full barrier cycle or streamed its half across the sockets.  These three counters
+    // separate the two, and they are written only inside the `tp_cpu_split && pool_b` branch, so an OFF run
+    // leaves them at zero and its dispatch byte-identical.
+    int64_t tp_split_calls = 0;       ///< verify windows that ran the socket split (both halves)
+    double tp_split_ms_node0 = 0.0;   ///< wall ms spent draining pool0's part
+    double tp_split_ms_node1 = 0.0;   ///< wall ms spent draining pool_b's part
+    // v100opt pnpar (opt-in STRATA_CPU_SPLIT_PAR=1, default OFF, inert): the two pool halves run AT THE SAME
+    // TIME instead of one after the other.  Same jobs, same partition, same outputs - only the schedule
+    // changes.  The counters separate the parallel arm from the sequential one: each half's own drain time
+    // (not a wall slice that includes the other half), the caller-side wait for the helper, and each pool's
+    // barrier phases read at the end of the run (pool_phase_snapshot).
+    bool tp_cpu_split_par = false;    ///< the armed split ran its two halves in parallel (set by the driver)
+    int64_t tp_split_par_calls = 0;   ///< verify windows that ran the PARALLEL split (both halves at once)
+    double tp_split_compute_ms_node0 = 0.0;   ///< pool0's own run_split_* wall, summed
+    double tp_split_compute_ms_node1 = 0.0;   ///< pool_b's own run_split_* wall, summed (helper thread)
+    double tp_split_await_ms = 0.0;           ///< caller-side wait for the helper after its own half finished
+    double tp_split_barrier_ms[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    /// Reads both pools' `phase_ms` counters into `tp_split_barrier_ms`:
+    /// [0]=pool0 wait-park [1]=pool0 drain [2]=pool0 re-park [3]=pool_b wait-park [4]=pool_b drain [5]=pool_b re-park.
+    /// Host-side diagnostic only; a driver calls it once per run before printing its split summary.
+    void pool_phase_snapshot();
+    int64_t tp_cpu_suppressed = 0;   ///< miss entries zeroed instead of computed (the rank without the CPU share)
     /// Plan v0.3 P6: the verify window's GPU plan (VRAM hits + the PCIe share of the misses); `pcie_num`/256 of
     /// each layer's distinct missed experts (the last ones in routing order) are read by the GPU over PCIe.
     GpuPlanSink* plan = nullptr;
@@ -596,6 +911,45 @@ struct ExpertDispatch {
     const char* fail = nullptr;
     int64_t fail_layer = -1;
     int64_t fail_expert = -1;
+
+    // v100opt plan-first (STRATA_PLAN_FIRST=1, opt-in): split dispatch into 4us plan+publish (1) vs CPU pool (2)
+    int plan_phase = 0;
+    int32_t* saved_kind = nullptr;
+    bool last_any_cpu = false;
+    // v100opt STRATA_GPU_PLAN=1: GPU built VRAM plan on-device; ids[i] < 0 encodes VRAM hit -(e+1), >= 0 CPU miss
+    bool gpu_plan = false;
+
+    // ============ v100opt tphits (opt-in STRATA_TP_HIT_STATS=1, default OFF, inert) ============
+    // Per-(layer,expert) hit/miss accounting for the hit-rate diagnosis.  Every read/write of these vectors is
+    // guarded by `hs_on`; with the option OFF nothing calls hs_note / enable_hit_stats, the vectors stay empty and
+    // the dispatch is byte-identical to the pre-tphits path.  No control flow reads them.
+    static bool hit_stats_enabled();   ///< reads STRATA_TP_HIT_STATS once; default OFF
+    bool hs_on = false;                ///< armed by enable_hit_stats() only when the option is on
+    int64_t hs_n_layers = 0;
+    int64_t hs_n_expert = 0;
+    // Per-layer totals (indexed by `layer`).
+    std::vector<int64_t> hs_hit;       ///< (layer,expert) served resident from VRAM
+    std::vector<int64_t> hs_refused;   ///< (layer,expert) routed but with no slot (a CPU miss of this cache)
+    std::vector<int64_t> hs_admitted;  ///< (layer,expert) first-use fills that took a slot
+    std::vector<int64_t> hs_offload;   ///< (layer,expert) read over PCIe (kind 1)
+    std::vector<int64_t> hs_peer;      ///< (layer,expert) served on another GPU (kind 2)
+    std::vector<int64_t> hs_tail;      ///< (layer,expert) skipped by STRATA_ROUTE_TAIL_SKIP
+    std::vector<int64_t> hs_suppress;  ///< (layer,expert) zeroed because the other rank owns the CPU share
+    // Per-(layer,expert) type mask (n_layers x n_expert): one bit per kind ever seen for the pair
+    // (bit0 hit, bit1 refused, bit2 admitted, bit3 offload, bit4 peer, bit5 tail, bit6 suppress).
+    std::vector<uint8_t> hs_mask;
+    // v100opt tpprofile: per-(layer,expert) routing count for the whole run (every hs_note call counts once,
+    // whatever its kind). The measured heat the export ranks by. Read/written only under hs_on.
+    std::vector<uint64_t> hs_use;
+    // v100opt prodprofile: per-(layer,expert) typed counts (n_layers x n_expert), read/written only under hs_on.
+    // hs_exp_hit: entries served resident from VRAM (type 0); hs_exp_miss: entries routed with no slot at routing
+    // time (type 1 refused). They survive across requests; the export keys the measured residence profile on them.
+    std::vector<int64_t> hs_exp_hit;
+    std::vector<int64_t> hs_exp_miss;
+    /// v100opt tpprofile: measured heat per (layer,expert) as a flat n_layers*n_expert array; empty when off.
+    const std::vector<uint64_t>& hs_heat() const { return hs_use; }
+    void enable_hit_stats(int64_t n_layers, int64_t n_expert);   ///< sizes the vectors and arms hs_on when the option is on
+    void hs_note(int64_t layer, int64_t expert, int type);       ///< type: 0 hit,1 refused,2 admitted,3 offload,4 peer,5 tail,6 suppress
 };
 
 /// `strata::core::PoolFn`, exactly.  Silent on failure BY SIGNATURE - see `ExpertDispatch::fail`.
@@ -611,6 +965,38 @@ void set_tail_skip_rank(int r);
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out);
+
+/// v100opt tpcpusplit2: the shared whole-expert socket partition (see the definition in expert_source.cpp).
+/// Reorders self-contained ExpertJobMulti so owner<1 jobs come first and returns the split point; each part
+/// then runs on the pool pinned to its own socket.  Exported so the CPU-only parity bench uses the SAME
+/// partition the serve dispatch runs, rather than a re-implementation that could drift from it.
+int64_t expert_jobs_split_by_owner(strata::kernels::cpu::ExpertJobMulti* jobs, int64_t njobs,
+                                   int16_t* job_owner);
+
+/// v100opt pnpar: reads STRATA_CPU_SPLIT_PAR once (default OFF).  ON arms the split's parallel half in the
+/// dispatch above - only when the split itself is armed (the driver sets ExpertDispatch::tp_cpu_split_par).
+bool expert_split_par_enabled();
+
+/// v100opt pnpar: what one parallel split window measured.  `node0_ms`/`node1_ms` are each pool's OWN
+/// run_split wall (so the parallel arm is comparable to the sequential arm's wall split); `await_ms` is what
+/// the calling thread spent waiting for the helper's half after its own finished - the cost the sequential
+/// arm hides inside the drain.
+struct SplitParTiming {
+    int64_t jobs_node0 = 0;
+    int64_t jobs_node1 = 0;
+    double node0_ms = 0.0;
+    double node1_ms = 0.0;
+    double await_ms = 0.0;
+};
+
+/// v100opt pnpar: the parallel schedule the serve dispatch runs, exported so the host parity test
+/// (tp_cpu_split_par_test) drives the SAME code rather than a re-implementation.  The jobs must already be
+/// partitioned by `expert_jobs_split_by_owner` (jobs [0,n0) on pool0, [n0,njobs) on pool1).  Returns false
+/// when one half is empty (nothing to overlap) and ran nothing.
+bool expert_split_run_parallel(strata::kernels::cpu::ExpertPool* pool0, strata::kernels::cpu::ExpertPool* pool1,
+                               const strata::kernels::cpu::NativeFmt& fmt, bool native,
+                               strata::kernels::cpu::ExpertJobMulti* jobs, int64_t njobs, int64_t n0,
+                               SplitParTiming& t);
 
 /// **THE HITS, LAUNCHED AFTER THE MISSES ARE STAGED AND BEFORE `post[l]`.**  Same shape as `PoolFn` and for the
 /// same reason: `session_loop` owns the ORDER and this owns the work, so the loop needs to know nothing about
@@ -876,6 +1262,29 @@ public:
         uint64_t crit_n = 0;
     };
     IoCounters io_counters() const;
+
+    // ============ v100opt pnpar (default OFF, inert): NUMA locality of the mapped expert bytes ============
+    // Fault the mapped expert ranges in from threads pinned to their owner node (first touch puts a fresh
+    // page-cache page on the faulting CPU's node), then audit the placement with move_pages(2).  Nothing is
+    // copied: the pass measures where the bytes actually are and migrates the misplaced ones when asked.
+    struct NumaLocalize {
+        int nodes = 0;                      // sockets spread over (0 = OFF)
+        int64_t range_pages = 0;            // pages this pass touched at all
+        int64_t already_resident_pages = 0; // pages the pass found already in the page cache (whose node was decided earlier)
+        int64_t wanted_bytes[2] = {0, 0};   // bytes the ownership rule assigns to each node
+        int64_t populated_pages[2] = {0, 0}; // pages FIRST faulted by this pass's pinned threads, per node
+        int64_t node_pages[2] = {0, 0};     // move_pages report: this pass's pages found on each node
+        int64_t other_pages = 0;            // pages on neither node (or unmapped: status -1)
+        int64_t misplaced_pages = 0;        // pages on the WRONG node for their owner
+        int64_t moved_pages = 0;            // pages move_pages migrated onto their owner's node
+        int64_t move_fail_pages = 0;        // migration refused (EINVAL/ENOENT: shared, pinned, unmapped)
+        bool used_populate = false;         // MADV_POPULATE_READ was available and used
+        bool move_pages_permitted = false;  // the move_pages audit ran (needs CAP_SYS_NICE; false = EPERM, the
+                                            // placement side is then reported by populate + numa_maps only)
+    };
+    /// Returns false when the tier has no usable file mapping (unbuffered O_DIRECT reads, the RAM complement,
+    /// Windows).  Opt-in diagnostic for the NUMA arms: never called when the split is OFF.
+    bool localize_numa(int nodes, bool migrate, NumaLocalize& out);
 
 private:
     const uint8_t* resident_blob(size_t index) const;

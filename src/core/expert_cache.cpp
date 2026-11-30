@@ -557,6 +557,14 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         layer_slot_range(l, lo, hi);
         layer_next_[(size_t) l] = (int32_t) lo;
     }
+    // v100opt lavram: the pending read-ahead tables.  `pending_` mirrors residency_'s indexing but marks a
+    // RESERVED (not yet landed) slot; residency_ stays kNotResident for it until the copy arrives.  Built here,
+    // not lazily, so `reserve_pending`/`land_pending` stay allocation-free on the token path.  All OFF-path inert:
+    // nothing fills pending_ unless an LA-VRAM caller calls reserve_pending.
+    pending_.assign((size_t) (n_layers > 0 ? n_layers : 0) * (size_t) (n_expert > 0 ? n_expert : 0), kNotResident);
+    la_reclaim_.assign((size_t) (n_layers > 0 ? n_layers : 0), std::vector<int32_t>());
+    la_inflight_.clear();
+    la_requested_ = 0; la_issued_ = 0; la_arrived_ = 0; la_used_ = 0; la_cancelled_ = 0; la_bytes_ = 0;
     return true;
 }
 
@@ -612,6 +620,22 @@ void ExpertCache::close() {
         cudaFree(base_);
         base_ = nullptr;
     }
+    // v100opt lavram: tear the pending read-ahead down.  Any entry still in flight is abandoned (counted, never
+    // waited for); its event is destroyed, never synchronized - close() must not block on a copy that has not
+    // landed.  Safe on the OFF path: la_inflight_ is empty and la_stream_ null, so these loops do nothing.
+    for (const LaInFlight& f : la_inflight_) {
+        if (f.event != nullptr) (void) cudaEventDestroy((cudaEvent_t) f.event);
+    }
+    if (!la_inflight_.empty()) {
+        la_cancelled_ += (int64_t) la_inflight_.size();
+    }
+    la_inflight_.clear();
+    if (la_stream_ != nullptr) {
+        (void) cudaStreamDestroy((cudaStream_t) la_stream_);
+        la_stream_ = nullptr;
+    }
+    pending_.clear();
+    la_reclaim_.clear();
     residency_.clear();
     slots_ = 0;
     live_slots_ = 0;
@@ -644,13 +668,31 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
     const size_t at = (size_t) (layer * n_expert_ + expert);
     if (residency_[at] != kNotResident) return residency_[at];
+    // v100opt lavram: an expert already in flight as a PENDING read-ahead is NOT admitted here.  Its reservation
+    // already owns a slot and a copy; admitting it would take a SECOND slot and publish residency while a copy is
+    // still landing - the double write the milestone forbids.  A normal miss this dispatch instead, and the
+    // landing itself publishes residency the moment the copy arrives.  Inert when pending_ is empty (OFF).
+    if (!pending_.empty() && pending_[at] != kNotResident) return kNotResident;
     // R4.2g: THE PER-LAYER PATH.  Same "no eviction" rule, but the ceiling is this layer's own range rather
     // than one counter shared by all 48 - which is what confined the measured hit rate to 2.97%.
     if (per_layer_) {
         if (layer_next_.empty()) return kNotResident;
         int64_t lo = 0, hi = 0;
         layer_slot_range(layer, lo, hi);
-        if ((int64_t) layer_next_[(size_t) layer] >= hi) return kNotResident;   // this layer's quota is full
+        if ((int64_t) layer_next_[(size_t) layer] >= hi) {
+            // v100opt tparena: with reclaim admission ON (default OFF, inert: the list is only ever
+            // filled by a cancelled read-ahead or by release_slot) a slot this layer freed earlier is
+            // claimed again before the quota gives up - what a caller-side swap policy needs.
+            if (reclaim_admit_ && !la_reclaim_.empty() && !la_reclaim_[(size_t) layer].empty()) {
+                int32_t slot = la_reclaim_[(size_t) layer].back();
+                la_reclaim_[(size_t) layer].pop_back();
+                if (slot < lo || slot >= hi || slot >= live_slots_) return kNotResident;
+                residency_[at] = slot;
+                ++admitted_;
+                return slot;
+            }
+            return kNotResident;   // this layer's quota is full
+        }
         residency_[at] = layer_next_[(size_t) layer]++;
         ++admitted_;
         return residency_[at];
@@ -658,6 +700,230 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (next_free_ >= slots_) return kNotResident;   // full: no eviction, deliberately - see the header
     residency_[at] = (int32_t) next_free_;
     return (int32_t) next_free_++;
+}
+
+// ================= v100opt tparena: caller-side replacement primitives (default OFF, inert) =================
+// The cache still evicts nothing by itself.  release_slot hands a slot back so a caller that measured its own
+// policy (the TP tier's heat swap, mirroring RemoteExpertOpt::adapt: fill the victim's slot with the new
+// bytes, then replace() to publish) can keep the layer's quota instead of watching admissions fail forever.
+bool ExpertCache::release_slot(int64_t layer, int32_t expert) {
+    if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    const size_t at = (size_t) (layer * n_expert_ + expert);
+    if (residency_[at] == kNotResident) return false;      // nothing held: nothing to free
+    if (!pending_.empty() && pending_[at] != kNotResident) return false;   // a copy in flight owns it
+    const int32_t slot = residency_[at];
+    if (slot < 0 || slot >= live_slots_) return false;     // outside the live arena (a shrunk tail)
+    residency_[at] = kNotResident;
+    if (!la_reclaim_.empty() && layer < (int64_t) la_reclaim_.size())
+        la_reclaim_[(size_t) layer].push_back(slot);
+    ++released_;
+    return true;
+}
+
+// ================= v100opt lavram: bounded pending read-ahead (default OFF, inert) =================
+// Reads STRATA_LA_VRAM once, like every other opt-in in this engine; default OFF means no caller below is
+// reached and the file's behaviour is byte-identical to the pre-lavram path.
+bool ExpertCache::la_vram_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_LA_VRAM");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+// ============ v100opt tpcpusplit (Option B): whole experts spread over the CPU sockets ============
+// Reads STRATA_TP_CPU_SPLIT once, like every other opt-in here; default OFF means no cpu_owner() call below is
+// ever made by the engine and the file's behaviour is byte-identical to the pre-tpcpusplit cache.
+bool ExpertCache::tpcpusplit_enabled() {
+    static const bool on = [] {
+        // STRATA_TP_CPU_SPLIT is the historical, still-functional alias; STRATA_CPU_SPLIT is the
+        // generic name the spec documents.  Both select the same socket split; TP takes precedence
+        // so existing scripts that set it keep working byte-identically.
+        const char* e = std::getenv("STRATA_TP_CPU_SPLIT");
+        if (e == nullptr) e = std::getenv("STRATA_CPU_SPLIT");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+/// Sockets to spread over: STRATA_TP_CPU_NODES (1..64), default 2.  A non-numeric or out-of-range value says so
+/// once and keeps 2 (the target's two sockets), matching the UMA-headroom guard's style.
+int ExpertCache::tpcpusplit_nodes() {
+    static const int n = [] {
+        const char* e = std::getenv("STRATA_TP_CPU_NODES");
+        if (e == nullptr) e = std::getenv("STRATA_CPU_NODES");   // generic alias, same 1..64 guard
+        if (e == nullptr) return 2;
+        char* end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        if (end != e && *end == '\0' && v >= 1 && v <= 64) return (int) v;
+        std::fprintf(stderr, "strata: STRATA_TP_CPU_NODES=%s is not an integer 1-64: using 2\n", e);
+        return 2;
+    }();
+    return n;
+}
+
+/// Builds the ownership table once, only when the option is on (the OFF path never reaches here because the
+/// engine never calls cpu_owner()).  Same rule as the header's expert_cpu_owner so a bench and the engine agree.
+int ExpertCache::cpu_owner(int64_t layer, int64_t expert) {
+    if (!tpcpusplit_enabled() || n_layers_ <= 0 || n_expert_ <= 0) return -1;
+    if (cpu_owner_.size() != (size_t) (n_layers_ * n_expert_)) {
+        cpu_nodes_ = tpcpusplit_nodes();
+        cpu_owner_.assign((size_t) (n_layers_ * n_expert_), -1);
+        cpu_counts_.assign((size_t) cpu_nodes_, 0);
+        for (int64_t l = 0; l < n_layers_; ++l)
+            for (int64_t ex = 0; ex < n_expert_; ++ex) {
+                const int o = expert_cpu_owner(l, ex, n_expert_, cpu_nodes_);
+                cpu_owner_[(size_t) (l * n_expert_ + ex)] = (int32_t) o;
+                if (o >= 0 && o < cpu_nodes_) ++cpu_counts_[(size_t) o];
+            }
+    }
+    if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return -1;
+    return cpu_owner_[(size_t) (layer * n_expert_ + expert)];
+}
+
+int64_t ExpertCache::cpu_owned_experts(int node) {
+    cpu_owner(0, 0);   // force the table to exist (no-op when the option is OFF: cpu_counts_ stays empty)
+    if (node < 0 || node >= cpu_nodes_) return 0;
+    return cpu_counts_[(size_t) node];
+}
+
+/// v100opt tpcpusplit: give the ownership table its dimensions WITHOUT the VRAM arena, so a CPU-only caller can
+/// ask cpu_owner() without open().  OFF (the default) is a literal no-op - nothing changes, the cache stays
+/// byte-identical to the pre-tpcpusplit path.  ON only records the layer/expert counts; cpu_owner() builds the
+/// table lazily from expert_cpu_owner.  No cudaMalloc, no residency touched.
+void ExpertCache::configure_ownership(int64_t n_layers, int64_t n_expert) {
+    if (!tpcpusplit_enabled()) return;
+    if (n_layers > 0 && n_expert > 0) { n_layers_ = n_layers; n_expert_ = n_expert; }
+    // Arm the node count too, so cpu_nodes() reports it before the first lazy cpu_owner() build.
+    cpu_nodes_ = tpcpusplit_nodes();
+}
+
+bool ExpertCache::has_pending(int64_t layer, int64_t expert) const {
+    if (pending_.empty()) return false;
+    if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    return pending_[(size_t) (layer * n_expert_ + expert)] != kNotResident;
+}
+
+int32_t ExpertCache::reserve_pending(int64_t layer, int64_t expert, const uint8_t* host_blob, std::string& err,
+                                     int64_t bytes) {
+    // Any conflict or lack of a free slot is an ABANDONED offer, counted (milestone rule: no eviction, no
+    // queueing beyond the cap - a conflict is simply not served, never a double write).
+    auto abandon = [&](const char* why) -> int32_t {
+        ++la_cancelled_;
+        if (err.empty()) err = std::string("lavram: abandoned ") + why;
+        return kNotResident;
+    };
+    ++la_requested_;
+    if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return abandon("indices");
+    if (host_blob == nullptr) return abandon("null host blob");
+    const size_t at = (size_t) (layer * n_expert_ + expert);
+    // Conflict 1: already resident - nothing to reserve, and nothing to double-write.
+    if (residency_[at] != kNotResident) return abandon("already resident");
+    // Conflict 2: already pending - the in-flight copy is the only writer of its slot.
+    if (!pending_.empty() && pending_[at] != kNotResident) return abandon("already pending");
+    // Conflict 3: the bounded in-flight list is full (this milestone's K).
+    if (la_cap_ <= 0 || (int64_t) la_inflight_.size() >= la_cap_) return abandon("in-flight cap");
+    // THE SLOT: from the reclaim list of cancelled pending slots first, else from the SAME cursor `admit` uses.
+    // Because both mechanisms advance the same cursor (or reuse a reclaimed slot that was never published),
+    // `admit` and `reserve_pending` can never claim the same slot twice.
+    int32_t slot = kNotResident;
+    if (!la_reclaim_.empty() && !la_reclaim_[(size_t) layer].empty()) {
+        slot = la_reclaim_[(size_t) layer].back();
+        la_reclaim_[(size_t) layer].pop_back();
+        if (slot < 0 || slot >= live_slots_) slot = kNotResident;
+    }
+    if (slot == kNotResident) {
+        if (per_layer_) {
+            if (layer_next_.empty()) return abandon("no per-layer cursor");
+            int64_t lo = 0, hi = 0;
+            layer_slot_range(layer, lo, hi);
+            if ((int64_t) layer_next_[(size_t) layer] >= hi) return abandon("layer quota full");
+            slot = layer_next_[(size_t) layer]++;
+        } else {
+            if (next_free_ >= live_slots_) return abandon("no free slot");
+            slot = (int32_t) next_free_++;
+        }
+        if (slot >= live_slots_) return abandon("slot outside live arena");
+    }
+    if (device_slot(slot) == nullptr) return abandon("slot address");
+    // The dedicated LA stream, created lazily (a copy is only ever issued here, so an OFF run creates nothing).
+    if (la_stream_ == nullptr) {
+        cudaStream_t st = nullptr;
+        const cudaError_t ce = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+        if (ce != cudaSuccess) return abandon("LA stream");
+        la_stream_ = (void*) st;
+    }
+    cudaEvent_t ev = nullptr;
+    const cudaError_t ee = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+    if (ee != cudaSuccess) return abandon("event");
+    const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
+    const cudaError_t e = cudaMemcpyAsync(device_slot(slot), host_blob, n, cudaMemcpyHostToDevice,
+                                          (cudaStream_t) la_stream_);
+    if (e != cudaSuccess) {
+        (void) cudaEventDestroy(ev);
+        la_reclaim_[(size_t) layer].push_back(slot);   // the slot was taken from the cursor: give it back
+        return abandon(cudaGetErrorString(e));
+    }
+    const cudaError_t re = cudaEventRecord(ev, (cudaStream_t) la_stream_);
+    if (re != cudaSuccess) {
+        (void) cudaEventDestroy(ev);
+        la_reclaim_[(size_t) layer].push_back(slot);
+        return abandon("event record");
+    }
+    pending_[at] = slot;   // RESERVED; residency_ stays kNotResident until the copy arrives
+    la_inflight_.push_back(LaInFlight{ layer, expert, slot, (void*) ev });
+    ++la_issued_;
+    la_bytes_ += (int64_t) n;
+    return slot;
+}
+
+int32_t ExpertCache::land_pending(int64_t layer, std::string& err, int32_t* out_experts, int out_cap) {
+    if (pending_.empty() || la_inflight_.empty()) return 0;
+    if (layer < 0 || layer >= n_layers_) return 0;
+    int32_t published = 0;
+    // Swap-remove: order does not matter, and every branch leaves exactly one owner for each entry's event.
+    for (size_t i = 0; i < la_inflight_.size(); ) {
+        const LaInFlight& f = la_inflight_[i];
+        if (f.layer != layer) { ++i; continue; }
+        const cudaError_t q = cudaEventQuery((cudaEvent_t) f.event);
+        if (q == cudaErrorNotReady) { ++i; continue; }        // still in flight: NOT published, normal miss
+        if (q != cudaSuccess) {                               // a failed copy: abandon, reclaim the slot
+            (void) cudaEventDestroy((cudaEvent_t) f.event);
+            pending_[(size_t) (f.layer * n_expert_ + f.expert)] = kNotResident;
+            if (!la_reclaim_.empty() && f.layer < (int64_t) la_reclaim_.size() && f.slot >= 0 && f.slot < live_slots_)
+                la_reclaim_[(size_t) f.layer].push_back(f.slot);
+            ++la_cancelled_;
+            la_inflight_[i] = la_inflight_.back();
+            la_inflight_.pop_back();
+            continue;
+        }
+        // ARRIVED: the only point where the read-ahead publishes residency (the existing `slot_of` mechanism).
+        const size_t at = (size_t) (f.layer * n_expert_ + f.expert);
+        if (residency_[at] != kNotResident) {                 // a normal admit published this cell meanwhile:
+            pending_[at] = kNotResident;                      // never double-publish - abandon this copy
+            (void) cudaEventDestroy((cudaEvent_t) f.event);
+            if (f.slot >= 0 && f.slot < live_slots_ && !la_reclaim_.empty() && f.layer < (int64_t) la_reclaim_.size())
+                la_reclaim_[(size_t) f.layer].push_back(f.slot);
+            ++la_cancelled_;
+            la_inflight_[i] = la_inflight_.back();
+            la_inflight_.pop_back();
+            if (!err.empty()) err = "lavram: pending copy lost its slot to a normal publication";
+            continue;
+        }
+        residency_[at] = f.slot;
+        pending_[at] = kNotResident;
+        ++la_arrived_;
+        ++published;
+        if (out_experts != nullptr && published <= out_cap) out_experts[published - 1] = (int32_t) f.expert;
+        (void) cudaEventDestroy((cudaEvent_t) f.event);
+        la_inflight_[i] = la_inflight_.back();
+        la_inflight_.pop_back();
+    }
+    return published;
+}
+
+void ExpertCache::note_la_used(int64_t n) {
+    if (n > 0) la_used_ += n;
 }
 
 uint8_t* ExpertCache::device_slot(int32_t slot) {

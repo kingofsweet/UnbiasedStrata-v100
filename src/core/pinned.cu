@@ -31,6 +31,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <linux/mman.h>
 #ifndef MAP_HUGE_2MB
@@ -409,6 +410,50 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
 
     // Register with CUDA BEFORE any page is touched: cudaHostRegister pins what is resident now, and a region
     // that has already been faulted in page by page is far more expensive to register and may fail outright.
+    // On Linux with dual-socket CPU split (STRATA_CPU_SPLIT=1 / STRATA_TP_CPU_SPLIT=1), attach per-half-layer
+    // NUMA mempolicies (MPOL_PREFERRED) BEFORE cudaHostRegister faults and pins the pages, matching the
+    // contiguous half-layer ownership in expert_cpu_owner() (experts 0..255 -> node 0, 256..511 -> node 1).
+#if defined(__linux__) && defined(SYS_mbind)
+    if (base && shared_file.empty() && bounds.size() >= 2) {
+        const char* cs = std::getenv("STRATA_CPU_SPLIT");
+        const char* ts = std::getenv("STRATA_TP_CPU_SPLIT");
+        const char* an = std::getenv("STRATA_ARENA_NUMA");
+        const bool split_on = (cs && cs[0] == '1') || (ts && ts[0] == '1');
+        const bool numa_off = an && an[0] == '0';
+        const bool owner_mod = std::getenv("STRATA_CPU_OWNER_MOD") != nullptr &&
+                               std::getenv("STRATA_CPU_OWNER_MOD")[0] == '1';
+        struct stat st_n1{};
+        if (split_on && !numa_off && !owner_mod && stat("/sys/devices/system/node/node1", &st_n1) == 0) {
+            constexpr int kMpolPreferred = 1;
+            const uint64_t align = (backing == PageBacking::LargePages) ? (2ull << 20) : 4096ull;
+            const unsigned long mask0 = 1ul << 0;
+            const unsigned long mask1 = 1ul << 1;
+            int bound_halves = 0;
+            int failed_halves = 0;
+            for (size_t i = 0; i + 1 < bounds.size(); ++i) {
+                const uint64_t lo = bounds[i];
+                const uint64_t hi = bounds[i + 1];
+                if (hi <= lo || hi > bytes) continue;
+                const uint64_t a0 = (lo + align - 1) & ~(align - 1);
+                const uint64_t a2 = hi & ~(align - 1);
+                const uint64_t a1 = ((lo + hi) / 2) & ~(align - 1);
+                if (a1 > a0) {
+                    if (syscall(SYS_mbind, (uint8_t*) base + a0, (unsigned long) (a1 - a0),
+                                kMpolPreferred, &mask0, 64ul, 0u) == 0) ++bound_halves;
+                    else ++failed_halves;
+                }
+                if (a2 > a1) {
+                    if (syscall(SYS_mbind, (uint8_t*) base + a1, (unsigned long) (a2 - a1),
+                                kMpolPreferred, &mask1, 64ul, 0u) == 0) ++bound_halves;
+                    else ++failed_halves;
+                }
+            }
+            note = "NUMA mbind " + std::to_string(bound_halves) + " half-layers (node0/node1" +
+                   (failed_halves ? ", " + std::to_string(failed_halves) + " failed" : std::string()) +
+                   "); " + note;
+        }
+    }
+#endif
     if (base) {
         // #243: STRATA_ARENA_PIN_GIB=N caps the registration from the start where the caller set no cap
         const int env_gib = arena_pin_cap_gib();

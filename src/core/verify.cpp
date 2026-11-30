@@ -1,8 +1,10 @@
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
+#include <cxxabi.h>   // v100opt P12
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/kernels/tp_ring.hpp"
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
 #include "strata/core/host_graph_launch.hpp"
 #endif
@@ -155,6 +157,8 @@ RouteResidentCfg& route_resident_cfg() {
 }
 inline bool g_lfuse_gate() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE_GATE"); return v == nullptr || v[0] != '0'; }(); return on; }
 inline bool g_lfuse_pair() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE_PAIR"); return v == nullptr || v[0] != '0'; }(); return on; }
+// C1 (spec-c1, opt-in, default OFF): lets the shared-expert lfuse chain take a window at n_tok == 1; 2..8 keep the path as today
+inline bool g_shared_fuse_n1() { static const bool on = [] { const char* v = std::getenv("STRATA_SHARED_FUSE_N1"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 inline bool g_qdedup() { static const bool on = [] { const char* v = std::getenv("STRATA_VERIFY_QDEDUP"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 // S26 STRATA_QFUSE=1: activation q8_1 images written by their producers (the GDN output norm) - the same bytes
 // fork F4 (Eddoursul): 2-4 token dense projections read an interleaved copy of the q8_1 activations (bitwise the same
@@ -203,6 +207,141 @@ bool env_on(const char* name) {
 const bool g_coherent = env_on("STRATA_VERIFY_COHERENT");
 const bool g_doorbell_store = env_on("STRATA_DOORBELL_STORE");
 #endif
+// v100opt tptpfull (STRATA_TP_FULL=1, opt-in, default OFF): a TP card's verify windows run the REAL expert path
+// (dynamic ExpertCache with demi blobs + CPU-recouvered misses) through the existing doorbell/plan handshake, so
+// they must not take the all-resident device-plan shortcut and must not be refused as "TP splits the routers".
+// Declared here, outside the HIP-only block, so CUDA reads it too. Default (env unset / != 1): byte-identical.
+static const bool g_tp_full = [] { const char* v = std::getenv("STRATA_TP_FULL"); return v != nullptr && v[0] == '1'; }();
+// v100opt tprealcache (STRATA_TP_REAL_CACHE=1, opt-in, default OFF): the serving TP harness replaces its fixed
+// subset tier with the production ExpertCache and the real doorbell/CPU dispatch. The consequence for this file is
+// the same as STRATA_TP_FULL's: a TP card must plan from the host residency table, never take the all-resident
+// device-plan shortcut, which takes no host plan and no CPU share. OFF: nothing below this line changes.
+static const bool g_tp_real = [] { const char* v = std::getenv("STRATA_TP_REAL_CACHE"); return v != nullptr && v[0] == '1'; }();
+// v100opt tpdiag (opt-in STRATA_TPDUMP=<path>, default unset => inert): host-side per-position logits dump and a
+// targeted MoE-layer dump for the R(whole reference) vs ON(REAL-cache TP) divergence. The default serving path is
+// byte-identical: every call below is guarded by g_tpdump_path != nullptr, and these two helpers run no kernels on
+// the normal path.  STRATA_TPDUMP_LAYER=<l> arms the MoE dump for one layer only; STRATA_TPDUMP_TOPK bounds rows.
+static const char* g_tpdump_path = [] { const char* v = std::getenv("STRATA_TPDUMP"); return (v != nullptr && v[0] != '\0') ? v : nullptr; }();
+static const int g_tpdump_layer = [] { const char* v = std::getenv("STRATA_TPDUMP_LAYER"); return v != nullptr ? std::atoi(v) : -1; }();
+static const int g_tpdump_topk = [] { const char* v = std::getenv("STRATA_TPDUMP_TOPK"); int n = v != nullptr ? std::atoi(v) : 8; if (n < 1) n = 1; if (n > 16) n = 16; return n; }();
+// v100opt tpdiag5 (opt-in STRATA_TPDUMP_ALL_LAYERS=1, default OFF): arm EVERY layer (0,1,2,...) instead of one,
+// to trace the priming window pos0=0 layer by layer. Inert (identical to before) when the var is unset.
+static const bool g_tpdump_all = [] { const char* v = std::getenv("STRATA_TPDUMP_ALL_LAYERS"); return v != nullptr && v[0] == '1'; }();
+// v100opt tpseed (opt-in STRATA_TPDUMP_VERIFY=1, default OFF): add the EAGER window-entry seed check - gather +
+// broadcast run on scratch buffers outside the captured graph, are synced on cs_, dumped, and host-checked against
+// broadcast(emb). Inert (no call, no kernel) when unset; the default path stays byte-identical.
+static const bool g_tpdump_verify = [] { const char* v = std::getenv("STRATA_TPDUMP_VERIFY"); return v != nullptr && v[0] == '1'; }();
+// v100opt tpreplay (opt-in STRATA_TPDUMP_REPLAY=1, default OFF): a POST-REPLAY window dump. The stale capture-time
+// tpdump_fp/tpdump_moe read host memcpy that has no ordering with a real graph replay, so their values are from the
+// previous window (invalid). This milestone records, INSIDE the window graph, capture-safe device->device copies of
+// each live buffer (a graph memcpy node) into a dedicated diagnostic arena diag_, then reads diag_ back ONCE after
+// the real cudaStreamSynchronize(cs_) of the replay. Every armed point brackets tp_ring_sum, so each rank reads its
+// own card's pre- and post-ring values after its own sync - no cross-rank race. Inert (no snapshot, no readout) when
+// unset; the default serving path is byte-identical. Emit is limited to the priming window (pos0=0) and the first
+// real window, so the parent sees the first layer whose hash differs between the R and TP arms.
+static const bool g_tpdump_replay = [] { const char* v = std::getenv("STRATA_TPDUMP_REPLAY"); return v != nullptr && v[0] == '1'; }();
+// v100opt tpquality (opt-in, default 0 = the exact tpreplay gate): STRATA_TPDUMP_FORCED_MAX=<F> extends the POST-REPLAY
+// emission from {priming, first real window} to the FIRST F REAL windows (pos0 > 0) of the serve loop, so a teacher-forced
+// run captures one logits snapshot per position for a KL comparison (see prof/bin-tpquality-*.sh). STRATA_TPDUMP_FORCED_START=
+// <pos> (default 0) names the position of the first counted window (the first decode window after a prompt of length n is
+// pos0 = n-1); windows below it are not counted as forced emissions. Both default to the tpreplay behaviour: unset, the
+// emit gate and the FP line format's new field are the only visible differences and the format is a pure superset.
+static const int64_t g_tpdump_forced_max = [] { const char* v = std::getenv("STRATA_TPDUMP_FORCED_MAX"); return v != nullptr ? std::atoll(v) : 0; }();
+static const int64_t g_tpdump_forced_start = [] { const char* v = std::getenv("STRATA_TPDUMP_FORCED_START"); return v != nullptr ? std::atoll(v) : 0; }();
+// v100opt tpquality (opt-in STRATA_TPDUMP_LOGITS_BIN=<path>, default unset => nothing written): beside the FP text dump,
+// tpreplay_emit appends a BINARY logits record + full float row for every armed head_logits snapshot of an emitted window.
+// A KL needs the full softmax over both arms' complete distributions: the top-k/first-4 text lines cannot give one. The
+// sidecar is the minimal sufficient dump. Inert unless the FP dump ran (same window gate).
+static const char* g_tpdump_logits_bin = [] { const char* v = std::getenv("STRATA_TPDUMP_LOGITS_BIN"); return (v != nullptr && v[0] != '\0') ? v : nullptr; }();
+static inline bool tp_arm(int64_t l) { return g_tpdump_layer >= 0 && (g_tpdump_all || l == (int64_t) g_tpdump_layer); }
+// v100opt tpdiag2: the head dump is now unambiguous. On a TP card head_logits_ is HALF the vocabulary
+// (n_vocab = head_->rows(), the card's global start = head_->vocab_offset()); tp_ring_pick exchanges each
+// card's local (value, global-index) and writes the SAME global argmax to picked on both cards. So the top-k
+// below is the card's LOCAL range (add vocab_off for the global id), and global_pick is the post-ring pick.
+// On the single-card reference (tp_rank<0, vocab_off=0, n_vocab=full) the local top-k IS the global head.
+static void tpdump_logits(int T, int64_t pos0, const float* logits, const int32_t* picked, int64_t n_vocab,
+                          int64_t vocab_off, int tp_rank, const char* path, int topk) {
+    if (logits == nullptr || path == nullptr || T <= 0 || n_vocab <= 0) return;
+    std::vector<float> h((size_t) T * (size_t) n_vocab);
+    if (cudaMemcpy(h.data(), logits, h.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    std::vector<int32_t> pick((size_t) T);
+    if (cudaMemcpy(pick.data(), picked, (size_t) T * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    std::FILE* f = std::fopen(path, "a"); if (f == nullptr) return;
+    for (int t = 0; t < T; ++t) {
+        const float* row = h.data() + (size_t) t * (size_t) n_vocab;
+        int ids[16]; float vals[16];
+        for (int i = 0; i < topk; ++i) { ids[i] = -1; vals[i] = -1e38f; }
+        for (int64_t v = 0; v < n_vocab; ++v) {
+            const float x = row[v];
+            if (x > vals[topk - 1]) {
+                int q = topk - 1;
+                while (q > 0 && vals[q - 1] < x) { vals[q] = vals[q - 1]; ids[q] = ids[q - 1]; --q; }
+                vals[q] = x; ids[q] = (int) v;
+            }
+        }
+        std::fprintf(f, "LOGPOS pos0=%lld row=%d rank=%d stage=local_topk vocab_off=%lld n_local=%lld global_pick=%d",
+                     (long long) pos0, t, tp_rank, (long long) vocab_off, (long long) n_vocab, (int) pick[t]);
+        for (int i = 0; i < topk; ++i) std::fprintf(f, " | %lld:%.6g", (long long) (ids[i] + vocab_off), vals[i]);
+        std::fprintf(f, "\n");
+    }
+    std::fflush(f); std::fclose(f);
+}
+// v100opt tpdiag2: a compact, tagged fingerprint (FNV-1a over the raw bit pattern + fp32 sum + first 4 values)
+// of one device row-major buffer, one line per row. Decides 'bit-identical across the two serving paths' vs
+// 'same length but summation-order numerics differ', with no large vectors in the parent's logs.
+static void tpdump_fp(const char* tag, int64_t layer, int grp, int tb, int n, int64_t stride, const float* dev,
+                      int tp_rank, int64_t pos0, const char* path) {
+    if (dev == nullptr || path == nullptr || n <= 0 || stride <= 0) return;
+    std::vector<float> h((size_t) n * (size_t) stride);
+    if (cudaMemcpy(h.data(), dev, h.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    std::FILE* f = std::fopen(path, "a"); if (f == nullptr) return;
+    for (int t = 0; t < n; ++t) {
+        const float* row = h.data() + (size_t) t * (size_t) stride;
+        uint64_t hv = 1469598103934665603ULL; double s = 0.0;
+        for (int64_t v = 0; v < stride; ++v) { hv ^= (uint64_t) *reinterpret_cast<const uint32_t*>(row + v); hv *= 1099511628211ULL; s += row[v]; }
+        std::fprintf(f, "FP tag=%s layer=%lld grp=%d tok=%d rank=%d pos0=%lld stride=%lld hash=%016llx sum=%.8g first=%.6g %.6g %.6g %.6g\n",
+                     tag, (long long) layer, grp, tb + t, tp_rank, (long long) pos0, (long long) stride,
+                     (unsigned long long) hv, s, row[0], row[1], row[2], row[3]);
+    }
+    std::fflush(f); std::fclose(f);
+}
+// v100opt tpdiag4: a compact hash of the window's staged token ids (which tokens each card/window actually ran)
+// plus the first few ids, so the priming token sequence itself is compared across arms at window entry.
+static void tpdump_tok(int64_t pos0, int T, const int32_t* tok, int tp_rank, const char* path) {
+    if (tok == nullptr || path == nullptr || T <= 0) return;
+    std::vector<int32_t> hh((size_t) T);
+    if (cudaMemcpy(hh.data(), tok, (size_t) T * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    uint64_t hv = 1469598103934665603ULL;
+    for (int t = 0; t < T; ++t) { hv ^= (uint64_t) (uint32_t) hh[t]; hv *= 1099511628211ULL; }
+    std::FILE* fo = std::fopen(path, "a"); if (fo == nullptr) return;
+    std::fprintf(fo, "TOK pos0=%lld rank=%d T=%d hash=%016llx ids", (long long) pos0, tp_rank, T, (unsigned long long) hv);
+    for (int t = 0; t < T && t < 8; ++t) std::fprintf(fo, " %d", hh[t]);
+    std::fprintf(fo, "\n");
+    std::fflush(fo); std::fclose(fo);
+}
+static void tpdump_moe(int64_t l, int grp, int tb, int n, int K, int64_t N, const int32_t* ids, const float* w, const float* bo, const int32_t* h_res, int64_t n_expert, int tp_rank, const char* path) {
+    if (ids == nullptr || bo == nullptr || path == nullptr) return;
+    std::vector<int32_t> hid((size_t) n * (size_t) K);
+    std::vector<float> hw((size_t) n * (size_t) K);
+    std::vector<float> hbo((size_t) n * (size_t) N);
+    if (cudaMemcpy(hid.data(), ids, hid.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    if (cudaMemcpy(hw.data(), w, hw.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    if (cudaMemcpy(hbo.data(), bo, hbo.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    std::FILE* f = std::fopen(path, "a"); if (f == nullptr) return;
+    for (int t = 0; t < n; ++t) {
+        std::fprintf(f, "MOE layer=%lld grp=%d tok=%d rank=%d slots:", (long long) l, grp, tb + t, tp_rank);
+        for (int k = 0; k < K; ++k) {
+            const int id = hid[t * K + k];
+            const int32_t slot = (h_res != nullptr && id >= 0 && id < (int32_t) n_expert) ? h_res[l * n_expert + id] : -1;
+            const char* kind = (slot >= 0) ? (tp_rank >= 0 ? "res_half_gpu" : "res_whole_gpu") : "whole_cpu_miss";
+            std::fprintf(f, " %d(w=%.6g,res=%d,%s)", id, hw[t * K + k], (int) slot, kind);
+        }
+        std::fprintf(f, " bo:");
+        for (int64_t r = 0; r < N; ++r) std::fprintf(f, " %.6g", hbo[t * N + r]);
+        std::fprintf(f, "\n");
+    }
+    std::fflush(f); std::fclose(f);
+}
 const bool g_trace = env_on("STRATA_VERIFY_TRACE");
 const bool g_no_multi_gr = env_on("STRATA_NO_MULTI_GR");   // #783 PR-g: per-token GR reads/writes and generic-T kernels again
 const bool g_no_batch_kv = env_on("STRATA_NO_BATCH_KV_STEP");   // #783 PR-d: per-token K/V and indexer appends again
@@ -291,6 +430,21 @@ bool device_is_sm75() {
 #endif
 }
 
+// v100opt P13: STRATA_HC_SFNX_QFUSE=1 - the sFNX read writes its consumer's q8_1 image (read once)
+inline bool hc_sfnx_qfuse() {
+    static const bool on = [] { return std::getenv("STRATA_HC_SFNX_QFUSE") != nullptr; }();
+    return on;
+}
+// v100opt P13: the interleaved-copy condition of quant_in (STRATA_QIL / device_is_sm75), factored out
+inline bool hc_qil_on() {
+#if defined(STRATA_USE_HIP)
+    return false;
+#else
+    static const int qil_env = [] { const char* v = std::getenv("STRATA_QIL"); return v != nullptr ? std::atoi(v) : -1; }();
+    return qil_env >= 0 ? qil_env != 0 : device_is_sm75();
+#endif
+}
+
 bool fuse_wait_on() {
 #if defined(STRATA_USE_HIP)
     static const int env = [] {
@@ -351,6 +505,31 @@ bool fuse_hits_on() {
 #else
     return false;
 #endif
+}
+
+// v100opt P15: STRATA_MOE_FUSE=1 - the CUDA side of folding moe_hit_add into the combine that follows (one launch
+// fewer).  The fused kernel already exists in native_moe.cu (combine_k10_vec4_hits): it adds each hit row into its
+// expert's part in register, then runs the same weighted fmaf chain in expert order - bitwise what moe_hit_add
+// (parts[row + i] += hit[row + i]) followed by combine_k10_vec4 gave.  Opt-in: default off, the path unchanged.
+bool moe_fuse_on() {
+#if defined(STRATA_USE_HIP)
+    return fuse_hits_on();
+#else
+    return fuse_hits_on() || env_on("STRATA_MOE_FUSE");   // v100opt P15: fuse_hits_on() is always false in this build
+#endif
+}
+
+// v100opt STRATA_SKIP_PCIE_GRAPH=1 (opt-in, default OFF): omit waitB + fetch_blobs/rebase + PCIe grouped kernels
+// from the captured window graph (5 nodes/layer = 240 nodes/window). Paired with expert_source.cpp forcing pcie_ok=false.
+inline bool skip_pcie_graph_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_SKIP_PCIE_GRAPH"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+// v100opt STRATA_GPU_PLAN=1 (opt-in, default OFF): hybrid on-device VRAM-hit plan + zero-miss skip
+// (works with --pipeline-windows 2; eliminates waitA, plan copy, PCIe nodes, and zero-miss waitCPU).
+inline bool gpu_plan_env_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_GPU_PLAN"); return v != nullptr && v[0] == '1'; }();
+    return on;
 }
 
 bool one_token_self_commit() {
@@ -605,14 +784,98 @@ Verifier::~Verifier() {
     for (cudaEvent_t e : df_join_)
         if (e) cudaEventDestroy(e);
     if (arena_) cudaFree(arena_);
+    if (diag_) cudaFree(diag_);            // v100opt tpreplay diagnostic arena
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
                      h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
+    // v100opt laovl (LA-INGRAPH-OVERLAP): the prediction branch's side stream, its fork/join events and its
+    // snapshot slot, created only on the ON path (null when OFF).  Destroy them BEFORE the table/scratch so
+    // any pending branch work is dropped before its scratch goes away.
+    if (la_cs_) cudaStreamDestroy(la_cs_);
+    if (la_fork_) cudaEventDestroy(la_fork_);
+    if (la_join_) cudaEventDestroy(la_join_);
+    if (la_slot_) cudaFree(la_slot_);
+    la_cs_ = nullptr; la_fork_ = nullptr; la_join_ = nullptr; la_slot_ = nullptr;
+    la_ingraph_free(la_);   // v100opt laingraph: its mapped table and scratch (a no-op when OFF)
+}
+
+
+// ---- v100opt laingraph (spec-la-ingraph) -----------------------------------------------------------
+// The mapped stamp of a layer for a target (1 = l+1, 2 = l+2): the window's epoch the graph wrote there,
+// or 0 when the in-graph path never published it.  A plain read of mapped memory: no CUDA call, no wait.
+uint32_t Verifier::la_slot_state(int64_t layer, int target) const {
+    if (!la_.on() || la_.host_stamp() == nullptr) return 0u;
+    if (layer < 0 || layer >= la_.n_layers() || (target != 1 && target != 2)) return 0u;
+    return *(volatile uint32_t*) (la_.host_stamp() + la_stamp_offset(layer, target));
+}
+
+// Inside the window's capture, on the stream being captured (cs): run each reachable target router over
+// the group's rows of mixed_ and publish its ids and this window's epoch.  A target this stage does not
+// own, a router that is not the production BF16 weight, or a batch / tensor-parallel window (whose row
+// layout or sharded routers the validated kernels do not describe) is a counted invalid for this layer -
+// never a foreign read, never a crash.  A CUDA failure turns the path off for this Verifier only.
+bool Verifier::la_predict_layer(int64_t l, int tb, int n, cudaStream_t cs, float* slot_dev) {
+    if (!la_.on()) return true;
+    if (batch_rec_) { la_.note_invalid(l, "a batch window's rows are not the verified in-graph shape"); return true; }
+    if (tp_rank_ >= 0 && !g_tp_full) { la_.note_invalid(l, "a tensor-parallel stage splits the routers: not this milestone"); return true; }
+    // v100opt tptpfull: with STRATA_TP_FULL=1 the TP stage's sharded routers are part of the milestone, so the
+    // predictor guard is skipped and the in-graph predictor runs on the TP card as well.
+    if (!la_.allocated()) { la_.note_invalid(l, "the mapped table is not allocated"); return true; }
+    if (!la_ingraph_rows_ok(n)) { la_.note_invalid(l, "the group rows exceed the predictor bound"); return true; }
+    // v100opt laovl (LA-INGRAPH-OVERLAP): run the prediction branch on the dedicated captured side stream
+    // la_cs_ beside the main chain, so the three launches no longer serialize into it.  The branch must read
+    // its OWN input snapshot, never `mixed_`: `mixed_` (one T*n_embd buffer) is rewritten by a later layer's
+    // hc read on `cs` while a lagging branch could still read it (a cross-stream WAR).  The snapshot memcpy
+    // runs on `cs` (ordered after every mixed_ producer captured so far), the fork event is recorded AFTER it
+    // on `cs`, and `la_cs_` waits on that fork - so the branch only ever reads slot_dev.  `cs` is never made
+    // to wait; la_cs_ rejoins cs once at the window's end.  d_logits/d_ids_dev stay shared: every prediction
+    // launch is on the single la_cs_ stream, so stream order serializes gemv/topk/publish across sites, and
+    // the end-join graph edge serializes them across window launches.
+    cudaStream_t pstream = cs;
+    const float* xin = mixed_ + (size_t) tb * (size_t) g_->n_embd;
+    if (la_cs_ != nullptr && la_fork_ != nullptr && slot_dev != nullptr) {
+        const size_t la_snap_bytes = (size_t) n * (size_t) g_->n_embd * sizeof(float);
+        if (cudaMemcpyAsync(slot_dev, xin, la_snap_bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
+            cudaEventRecord(la_fork_, cs) != cudaSuccess ||
+            cudaStreamWaitEvent(la_cs_, la_fork_, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "strata verify: la-ingraph off at layer %lld (overlap fork failed)\n", (long long) l);
+            la_.disable();
+            return false;
+        }
+        pstream = la_cs_;
+        xin = slot_dev;
+        la_forked_ = true;
+    }
+    // Default horizon 1: launch only the l+1 router.  With STRATA_LA_INGRAPH_HORIZONS=2 the l+2 router is
+    // launched too (the table and target-2 support are retained in both cases).
+    for (int target = 1; target <= la_.horizons(); ++target) {
+        const int64_t tl = l + target;
+        if (!la_.target_in_range(tl)) { la_.note_invalid(l, "the target layer is not served by this stage"); continue; }
+        const LayerView tv(*wt_, tl);
+        const WeightRef* w = tv.get("ffn_gate_inp.weight");
+        if (w == nullptr || w->kind != WeightKind::Bf16InF32 || !la_.router_ok(w->data, w->bytes)) {
+            la_.note_invalid(l, "the target router is not the production BF16 weight");
+            continue;
+        }
+        std::string rerr;
+        if (la_.trace())
+            std::fprintf(stderr, "strata la-ingraph: record inst=%p stamp=%p layer=%lld target=%d epoch=%u\n",
+                         (void*)&la_, (void*)la_.host_stamp(), (long long) l, target, la_.epoch());
+        if (!la_ingraph_record(la_, (const uint16_t*) w->data, xin,
+                               l, target, n, pstream, rerr)) {
+            std::fprintf(stderr, "strata verify: la-ingraph off at layer %lld (%s)\n", (long long) l, rerr.c_str());
+            la_.disable();
+            return false;
+        }
+    }
+    return true;
 }
 
 bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) {
+
     if (next_ && !next_->set_logit_bias(bias, err)) return false;
     if (le_ < g_->n_layers) return true;
     const OnDevice on_device(device_);
@@ -687,6 +950,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) { err = "verify: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
+    if (tp_rank_ >= 0 && head_ != nullptr && head_->loaded()) n_vocab_ = head_->rows();   // v100opt TP: the half-head
 
     const strata::kernels::QsaShapes s = shapes_of(g);
     cap_ = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
@@ -712,7 +976,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped((size_t) strata::kernels::kVerifyMaxT * strata::kernels::kNonfiniteBlocks * 4, (void**) &h_nf_,
                      (void**) &m_nf_) &&
               mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
-              mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
+              mapped((gpu_plan_env_on() ? (size_t) g.n_layers : 1u) * (size_t) T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
               mapped(T * K * 4, (void**) &h_w_, (void**) &m_w_) &&
               mapped(64, (void**) &h_seq_, (void**) &m_seq_) &&
               mapped(64, (void**) &h_flag_, (void**) &m_flag_) &&
@@ -721,7 +985,48 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
     if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
+    // v100opt laingraph (spec-la-ingraph, STRATA_LA_INGRAPH=1, default OFF): the in-graph l+1/l+2
+    // predictor's mapped table and scratch, allocated here and never during a capture.  With the variable
+    // unset, configure sees it absent and la_ingraph_alloc allocates nothing at all.
+    la_.configure(g.n_layers, lb_, le_, g.n_embd, g.n_expert);
+    if (la_.on()) {
+        std::string laerr;
+        if (!la_ingraph_alloc(la_, laerr)) {
+            std::fprintf(stderr, "strata verify: la-ingraph off (%s)\n", laerr.c_str());
+            la_.disable();
+        } else {
+            // v100opt laovl (LA-INGRAPH-OVERLAP): the prediction branch's dedicated captured side stream,
+            // its fork/join events and the per-(layer, group) input snapshot slot.  Created at INIT only
+            // (never during a capture) and only on the ON path; with the milestone OFF this whole block
+            // is skipped and the engine is byte-identical.  la_slot_ holds every (layer, group) row block
+            // the stage can snapshot: rows x (le_-lb_) x 2 groups x n_embd fp32.  On any failure the
+            // overlap stays off (la_cs_ null) and la_predict_layer falls back to the original single-stream
+            // capture, so the milestone degrades to the prototype, never a broken window.
+            OnDevice on_la(device_);
+            int64_t la_layers = (le_ < 0 ? g.n_layers : le_) - lb_;
+            if (la_layers < 1) la_layers = 1;
+            const size_t la_slot_floats = (size_t) la_layers * 2u * (size_t) kLaMaxRows * (size_t) g.n_embd;
+            const cudaStream_t saved_cs = cs_;
+            bool la_ok = cudaStreamCreateWithFlags(&la_cs_, cudaStreamNonBlocking) == cudaSuccess &&
+                         cudaEventCreateWithFlags(&la_fork_, cudaEventDisableTiming) == cudaSuccess &&
+                         cudaEventCreateWithFlags(&la_join_, cudaEventDisableTiming) == cudaSuccess;
+            if (la_ok && cudaMalloc((void**) &la_slot_, la_slot_floats * sizeof(float)) != cudaSuccess) la_ok = false;
+            (void) cudaGetLastError();
+            if (!la_ok) {   // overlap unavailable: keep the prototype's single-stream in-graph path
+                if (la_cs_) { cudaStreamDestroy(la_cs_); la_cs_ = nullptr; }
+                if (la_fork_) { cudaEventDestroy(la_fork_); la_fork_ = nullptr; }
+                if (la_join_) { cudaEventDestroy(la_join_); la_join_ = nullptr; }
+                if (la_slot_) { cudaFree(la_slot_); la_slot_ = nullptr; }
+                std::fprintf(stderr, "strata verify: la-ingraph overlap off (the prediction branch could not be created)\n");
+            } else {
+                std::fprintf(stderr, "strata verify: la-ingraph overlap on (side stream + %zu float snapshot slot for [%lld,%lld))\n",
+                             la_slot_floats, (long long) lb_, (long long) (le_ < 0 ? g.n_layers : le_));
+            }
+            (void) saved_cs;
+        }
+    }
     if (bal_ != nullptr) {   // set_pcie_balance: four stamp words per (layer, group)
+
         if (!mapped((size_t) g.n_layers * 2 * 4 * 8, (void**) &h_bal_, (void**) &m_bal_)) {
             err = "verify: mapped balance stamps allocation failed";
             return false;
@@ -783,12 +1088,15 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
+        // v100opt TP E3a: a TP card's grouped kernels run over half-width blobs (n_ff/2); size their scratch to
+        // match. tp_rank_ is -1 in the default engine (only the TP harness sets it), so the default path is unchanged.
+        const int64_t scratch_ff = (tp_rank_ >= 0) ? (g.n_ff / 2) : g.n_ff;
         hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
             strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
-            strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
+            strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), scratch_ff)));
         head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
-        sh_bf16_ = b.take<uint16_t>(T * N); sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff);
-        sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
+        sh_bf16_ = b.take<uint16_t>(T * N); sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff_shexp);
+        sh_up_ = b.take<float>(T * (uint64_t) g.n_ff_shexp); sh_g_ = b.take<float>(T + 4);
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
         arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T));
         one_ = b.take<int32_t>(4);
@@ -802,6 +1110,29 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     cudaMemset(arena_, 0, count.used);
+    // v100opt tpreplay (opt-in, default OFF): the diagnostic arena. Allocated at INIT only (never during a capture).
+    // Sized for one whole-model window's armed snapshots: entry (emb + R), per layer {residual_in, attn_in, ring
+    // pre/post (2 kinds) with G groups} and the head. A generous fixed cap: it must not grow per window. With HC streams
+    // residual_in spans HC*N per token, ring/MoE/head span N per token; we budget the larger of those per slot.
+    if (g_tpdump_replay) {
+        const int64_t maxstride = std::max<int64_t>(N, (int64_t) HC * N);
+        const int64_t rowmax = std::max<int64_t>((int64_t) strata::kernels::kVerifyMaxT, (int64_t) max_t_);
+        const size_t per_layer = (size_t) rowmax * (size_t) maxstride;   // residual/attn/ring slots each use rowmax*N or rowmax*HC*N
+        size_t floats = 2 * per_layer;                                   // entry emb (N) + entry R (HC*N), both rowmax
+        floats += (size_t) g.n_layers * 2u * 2u * per_layer;            // per layer: {residual_in+attn_in} and {2 ring brackets} x G=2
+        floats += (size_t) rowmax * (size_t) std::max<int64_t>(N, n_vocab_);  // head logits
+        diag_cap_ = floats;
+        if (cudaMalloc((void**) &diag_, diag_cap_ * sizeof(float)) != cudaSuccess) {
+            diag_ = nullptr; diag_cap_ = 0;
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "strata verify: tpreplay diagnostic arena (%zu MiB) does not fit; replay snapshots disabled\n",
+                         diag_cap_ * sizeof(float) >> 20);
+        } else {
+            cudaMemset(diag_, 0, diag_cap_ * sizeof(float));
+            std::fprintf(stderr, "strata verify: tpreplay diagnostic arena on (%zu floats, %zu MiB)\n",
+                         diag_cap_, diag_cap_ * sizeof(float) >> 20);
+        }
+    }
     if (hflag_out_d_ != nullptr && hcount_d_ == nullptr) {   // the overlapped split's hand-off counter
         if (cudaMalloc((void**) &hcount_d_, 64) != cudaSuccess) { err = "verify: hand-off counter allocation failed"; return false; }
         cudaMemset(hcount_d_, 0, 64);
@@ -849,7 +1180,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // streams get the device's highest priority (HIP: the default priority, as the drafter's)
     auto make_stream = [](cudaStream_t* s) -> cudaError_t {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        static const bool hi = [] {   // (STRATA_PIPED_CONCURRENT_PRIO=0: the default priority)
+        static const bool hi = [] {   // (STRATA_PIPED_CONCURRENT_PRIO=0: the default priority; STRATA_PL_STREAM_PRIO=1: high prio vs MTP)
+            const char* plp = std::getenv("STRATA_PL_STREAM_PRIO");
+            if (plp != nullptr && plp[0] == '1') return true;
             const char* v = std::getenv("STRATA_PIPED_CONCURRENT");
             const char* p = std::getenv("STRATA_PIPED_CONCURRENT_PRIO");
             return v != nullptr && std::atoi(v) != 0 && (p == nullptr || std::atoi(p) != 0);
@@ -929,10 +1262,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         }
     }
     if (g_side_mixer() > 0 &&
-        (cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess ||
+        (make_stream(&side_) != cudaSuccess ||
         cudaEventCreateWithFlags(&mfork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&mjoin_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&side2_, cudaStreamNonBlocking) != cudaSuccess ||
+        make_stream(&side2_) != cudaSuccess ||
         cudaEventCreateWithFlags(&pfork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pjoin_, cudaEventDisableTiming) != cudaSuccess)) {
         err = "verify: the mixer branch's stream / events could not be created";
@@ -944,6 +1277,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const char* v = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
         // (not with set_always_publish: the device table may lag the host's while windows are in flight)
         device_plan_ = !all_resident_ && !always_publish_ && (v != nullptr && std::atoi(v) != 0);
+        // v100opt tptpfull: a TP card runs the real doorbell + copy_rows_from_mapped path, never the all-resident
+        // device-plan shortcut (that path takes no host plan/doorbell, which the real expert path needs).
+        // v100opt tprealcache: the same reason for the real-cache TP arm - its cold experts need the host plan,
+        // the doorbell and the CPU share.  OFF (STRATA_TP_REAL_CACHE unset): byte-identical to the line above.
+        if ((g_tp_full || g_tp_real) && tp_rank_ >= 0) device_plan_ = false;
+        gpu_plan_ = gpu_plan_env_on() && !all_resident_ && !remote_opt_ && !la_.on() && tp_rank_ < 0 &&
+                    hits.d_res != nullptr && hits.cache_base != nullptr;
+        if (gpu_plan_) device_plan_ = false;
     }
     // (halo's STRATA_VERIFY_RESIDENT=1 is this window's all_resident_ graph above, which 0.1.39 has on by default)
     if (g_qfuse() || g_qfuse_hc()) {   // S26: the HC read's q8_1 group counters, zeroed once (each launch leaves them zero)
@@ -954,24 +1295,205 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             qcnt_ = nullptr;
         }
     }
-    if (all_resident_ || device_plan_) {
+    if (all_resident_ || device_plan_ || gpu_plan_) {
         bool ok2 = true;
-        if (device_plan_)
+        if (device_plan_ || gpu_plan_)
             ok2 = cudaMalloc((void**) &skip_, 64) == cudaSuccess && cudaMemset(skip_, 0, 64) == cudaSuccess;
         if (ok2 && hits.slot_off != nullptr && hits.n_slots > 0) {
             ok2 = cudaMalloc((void**) &slot_off_d_, (size_t) hits.n_slots * sizeof(unsigned long long)) == cudaSuccess &&
                   cudaMemcpy(slot_off_d_, hits.slot_off, (size_t) hits.n_slots * sizeof(unsigned long long),
                              cudaMemcpyHostToDevice) == cudaSuccess;
         }
-        if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; }
+        if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; gpu_plan_ = false; }
     }
-    std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
+    std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s%s\n", max_t,
                  (double) count.used / 1048576.0,
-                 all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : "");
+                 all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : "",
+                 gpu_plan_ ? " (STRATA_GPU_PLAN=1: on-device hybrid plan + zero-miss skip)" : "");
     return true;
 }
 
 const float* Verifier::final_R(int t) const { return R_ + (size_t) t * (size_t) (g_->hc * g_->n_embd); }
+
+// v100opt tpseed (STRATA_TPDUMP_VERIFY=1): the minimal faithful `gather_dev + broadcast_streams + dump` test the
+// capture-time dump cannot be. It runs the SAME entry kernels the graph records, but eagerly on its OWN scratch
+// device buffers (never emb_/R_ of serving), syncs them on cs_, dumps them, and host-checks the broadcast identity
+// R_[t*HC*N + i] == emb[t*N + i%N]. A dump written here reflects the window's TRUE entry state, because the copy
+// is ordered on cs_ after a sync. Inert unless STRATA_TPDUMP_VERIFY=1; the serving path is byte-identical.
+void Verifier::tpseed_eager(int T, const int32_t* tokens_host, const ModelGeometry& g, const WeightTable& wt,
+                            std::string& err) const {
+    using namespace strata::kernels;
+    const int64_t N = g.n_embd, HC = g.hc;
+    if (T < 1 || N <= 0 || HC <= 0) return;
+    float* emb_v = nullptr; float* R_v = nullptr; int32_t* tok_v = nullptr;
+    const size_t ebytes = (size_t) T * (size_t) N * sizeof(float);
+    const size_t rbytes = (size_t) T * (size_t) HC * (size_t) N * sizeof(float);
+    if (cudaMalloc((void**) &emb_v, ebytes) != cudaSuccess ||
+        cudaMalloc((void**) &R_v, rbytes) != cudaSuccess ||
+        cudaMalloc((void**) &tok_v, (size_t) T * sizeof(int32_t)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (emb_v) cudaFree(emb_v); if (R_v) cudaFree(R_v); if (tok_v) cudaFree(tok_v);
+        return;   // scratch allocation failed: the diagnostic is best-effort, it must not fail the window
+    }
+    if (cudaMemcpyAsync(tok_v, tokens_host, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaFree(emb_v); cudaFree(R_v); cudaFree(tok_v);
+        return;
+    }
+    if (const NativeEmbed* ne = native_embed()) {
+        ne->gather_dev(tok_v, T, emb_v, cs_);
+    } else {
+        const WeightRef* w = wt.find("token_embd.weight");
+        if (w == nullptr || w->codebook_iq4nl || (w->code_bits != 2 && w->code_bits != 4 && w->code_bits != 8)) {
+            cudaFree(emb_v); cudaFree(R_v); cudaFree(tok_v);
+            return;
+        }
+        const auto* codes = (const uint8_t*) w->data;
+        const auto* scales = (const float*) (codes + w->codes_bytes);
+        const auto* offsets = w->has_offset ? (const float*) (codes + w->codes_bytes + w->scales_bytes) : nullptr;
+        const uint64_t row_codes = (uint64_t) (w->ne0 / (8 / w->code_bits));
+        const uint64_t row_groups = (uint64_t) (w->ne0 / w->group_elems);
+        embedding_gather_dev(codes, scales, offsets, tok_v, T, w->ne0, w->code_bits, w->code_bias, w->group_elems,
+                             row_codes, row_groups, emb_v, cs_);
+    }
+    broadcast_streams(emb_v, R_v, N, (int) HC, T, cs_);
+    const cudaError_t ee = cudaGetLastError();
+    const cudaError_t es = cudaStreamSynchronize(cs_);   // this window's real kernels; the copy below is ordered
+    if (ee != cudaSuccess || es != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaFree(emb_v); cudaFree(R_v); cudaFree(tok_v);
+        return;
+    }
+    // the true entry state of THIS window (ordered after the sync, not a stale capture-time read)
+    tpdump_fp("emb_seed_eager", -1, 0, 0, T, N, emb_v, tp_rank_, last_pos0_, g_tpdump_path);
+    tpdump_fp("R_seed_eager", -1, 0, 0, (int) (T * HC), N, R_v, tp_rank_, last_pos0_, g_tpdump_path);
+    // host cross-check: the broadcast must be an EXACT copy. Compare emb[t*N+j] against R[t*HC*N + s*N + j].
+    std::vector<float> he((size_t) T * (size_t) N), hr((size_t) T * (size_t) HC * (size_t) N);
+    if (cudaMemcpy(he.data(), emb_v, ebytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+        cudaMemcpy(hr.data(), R_v, rbytes, cudaMemcpyDeviceToHost) == cudaSuccess) {
+        size_t bad = 0, total = 0;
+        for (int t = 0; t < T; ++t)
+            for (int64_t s = 0; s < HC; ++s)
+                for (int64_t j = 0; j < N; ++j) {
+                    ++total;
+                    if (memcmp(&he[(size_t) t * N + j], &hr[((size_t) t * HC + s) * N + j], 4) != 0)
+                        ++bad;
+                }
+        std::FILE* fp = std::fopen(g_tpdump_path, "a");
+        if (fp != nullptr) {
+            std::fprintf(fp, "VCHK pos0=%lld rank=%d T=%d HC=%lld N=%lld broadcast_exact=%s mismatches=%zu/%zu\n",
+                         (long long) last_pos0_, tp_rank_, T, (long long) HC, (long long) N,
+                         bad == 0 ? "YES" : "NO", bad, total);
+            std::fflush(fp); std::fclose(fp);
+        }
+    }
+    cudaFree(emb_v); cudaFree(R_v); cudaFree(tok_v);
+}
+
+// v100opt tpreplay (STRATA_TPDUMP_REPLAY=1): the POST-REPLAY readout. Called once per served window right after the
+// window's cudaStreamSynchronize(cs_), so diag_ holds THIS window's replayed values (each was a graph memcpy node
+// copied from the live buffer at replay time - not a stale capture-time host read). Reads diag_ D2H once, then emits
+// one compact FP line per recorded snapshot, exactly the format tpdump_fp used, so the parent's first-difference
+// compare works unchanged. A record's row span is its offset to the next record (last record spans to diag_used_).
+// Emit is limited to the priming window (pos0==0) and the FIRST real window (pos0>0), tagged with this card's rank.
+// v100opt tpquality per-rank sidecar: two TP ranks used to append to ONE STRATA_TPDUMP_LOGITS_BIN path and each
+// record was written with several separate fwrite calls, so the two ranks' records interleaved and the analyzer
+// read a mid-record fragment as a header (bad magic, and a garbage voff). The sidecar is now one FILE PER RANK:
+// STRATA_TPDUMP_LOGITS_BIN may contain '%r' (replaced by the rank number); otherwise, in TP (rank >= 0) '.rankN'
+// is appended. A single-card reference (rank < 0) keeps the requested path byte-for-byte unchanged.
+static std::string tpdump_bin_path(const char* base, int rank) {
+    std::string s(base);
+    const std::string m = "%r";
+    size_t k = s.find(m);
+    if (k != std::string::npos) { s.replace(k, m.size(), std::to_string(rank < 0 ? 0 : rank)); return s; }
+    if (rank >= 0) s += ".rank" + std::to_string(rank);
+    return s;
+}
+void Verifier::tpreplay_emit(int T, int64_t pos0) {
+    if (!g_tpdump_replay || diag_ == nullptr || g_tpdump_path == nullptr || diag_used_ == 0 || diag_recs_.empty()) return;
+    const bool priming = (pos0 == 0);
+    const bool first_real = (pos0 > 0) && !diag_emit_done_;
+    // v100opt tpquality: with STRATA_TPDUMP_FORCED_MAX=F a real window (pos0>0) also emits, until F windows were
+    // emitted (STRATA_TPDUMP_FORCED_START skips windows below a position). F unset/0: the gate below is exactly the
+    // tpreplay gate, every emitted window the same FP lines as before (the only added bytes are the optional
+    // sidecar, itself inert unless STRATA_TPDUMP_LOGITS_BIN is set).
+    const bool forced = (pos0 > 0) && g_tpdump_forced_max > 0 && pos0 >= g_tpdump_forced_start &&
+                        diag_forced_emitted_ < g_tpdump_forced_max;
+    if (!priming && !first_real && !forced) return;
+    if (first_real) diag_emit_done_ = true;
+    if (forced) ++diag_forced_emitted_;
+    const bool only_head = forced && !priming && !first_real;   // a forced window's FP lines: head_logits only (compact)
+    std::vector<float> h(diag_used_);
+    if (cudaMemcpy(h.data(), diag_, diag_used_ * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    std::FILE* f = std::fopen(g_tpdump_path, "a"); if (f == nullptr) return;
+    // v100opt tpquality per-rank sidecar: THIS rank's binary file, opened at most once per window in append
+    // mode (see tpdump_bin_path). No other process ever shares the path, so a record cannot be torn in half.
+    std::FILE* fb = nullptr;
+    bool fb_open_failed = false;
+    std::fprintf(f, "REPLAY begin pos0=%lld rank=%d T=%d win=%s snaps=%zu\n",
+                 (long long) pos0, tp_rank_, T,
+                 priming ? "priming" : (first_real ? "first_real" : "forced"), diag_recs_.size());
+    for (size_t i = 0; i < diag_recs_.size(); ++i) {
+        const DiagRec& r = diag_recs_[i];
+        const size_t nxt = (i + 1 < diag_recs_.size()) ? diag_recs_[i + 1].off : diag_used_;
+        const size_t span = nxt - r.off;
+        const int64_t stride = r.stride;
+        if (stride <= 0 || span == 0) continue;
+        const int ntok = (int) (span / (size_t) stride);
+        const bool is_head = (std::strcmp(r.tag, "head_logits") == 0);
+        if (only_head && !is_head) continue;      // a forced window's text dump: the head only (compact, KL-relevant)
+        // v100opt tpquality sidecar record, one per (window, row): a fixed header then the row's floats. The FP text
+        // line keeps its exact format; the binary file is where a KL can be computed exactly, because the text dump
+        // only prints a hash, the sum and the first four values. Fixed header (little-endian, 40 B):
+        //   u32 magic 'TQLB' | u32 hdr=40 | i64 pos0 | i32 rank | i32 tok | i32 layer | i32 grp | i32 vocab_offset
+        //   | u32 nval | (nval floats follow)
+        // The analyzer stitches the two TP ranks by vocab_offset into one full-vocabulary vector.
+        // v100opt tpquality: open this rank's sidecar at the first head snapshot of THIS window (at most once).
+        if (is_head && g_tpdump_logits_bin != nullptr && fb == nullptr && !fb_open_failed) {
+            const std::string bpath = tpdump_bin_path(g_tpdump_logits_bin, tp_rank_);
+            fb = std::fopen(bpath.c_str(), "ab");
+            if (fb == nullptr) { fb_open_failed = true; std::fprintf(stderr, "strata verify: tpreplay logits sidecar %s not writable\n", bpath.c_str()); }
+        }
+        for (int t = 0; t < ntok; ++t) {
+            const float* row = h.data() + r.off + (size_t) t * (size_t) stride;
+            uint64_t hv = 1469598103934665603ULL; double s = 0.0;
+            for (int64_t v = 0; v < stride; ++v) { hv ^= (uint64_t) *reinterpret_cast<const uint32_t*>(row + v); hv *= 1099511628211ULL; s += row[v]; }
+            std::fprintf(f, "FP tag=%s layer=%lld grp=%d tok=%d rank=%d pos0=%lld stride=%lld hash=%016llx sum=%.8g first=%.6g %.6g %.6g %.6g\n",
+                         r.tag, (long long) r.layer, r.grp, r.tokbase + t, tp_rank_, (long long) pos0,
+                         (long long) stride, (unsigned long long) hv, s, row[0], row[1], row[2], row[3]);
+            if (fb != nullptr) {
+                // One record = ONE contiguous buffer written by ONE fwrite: the header and its float row land
+                // together, so no other writer can ever split a record. Byte layout is unchanged (40-byte header
+                // with layer truncated to i32 exactly as the old fwrite(&r.layer, 4, 1, fb), then nval floats).
+                const uint32_t magic = 0x424C5154u;   // 'TQLB'
+                const uint32_t hdr = 40;
+                const int32_t tok = r.tokbase + t;
+                const int32_t voff = r.voff;
+                const uint32_t nval = (uint32_t) stride;
+                const int64_t p0 = pos0;
+                const int32_t lay32 = (int32_t) r.layer;
+                const int32_t grp = r.grp;
+                std::vector<char> recbuf(40 + (size_t) stride * sizeof(float));
+                char* wp = recbuf.data();
+                std::memcpy(wp, &magic, 4); wp += 4;
+                std::memcpy(wp, &hdr, 4); wp += 4;
+                std::memcpy(wp, &p0, 8); wp += 8;
+                std::memcpy(wp, &tp_rank_, 4); wp += 4;
+                std::memcpy(wp, &tok, 4); wp += 4;
+                std::memcpy(wp, &lay32, 4); wp += 4;
+                std::memcpy(wp, &grp, 4); wp += 4;
+                std::memcpy(wp, &voff, 4); wp += 4;
+                std::memcpy(wp, &nval, 4); wp += 4;
+                std::memcpy(wp, row, (size_t) stride * sizeof(float));
+                if (std::fwrite(recbuf.data(), 1, recbuf.size(), fb) != recbuf.size()) {
+                    std::fprintf(stderr, "strata verify: tpreplay logits sidecar write short (rank %d pos0 %lld tok %d)\n", tp_rank_, (long long) pos0, tok);
+                }
+            }
+        }
+    }
+    if (fb != nullptr) { std::fflush(fb); std::fclose(fb); }
+    std::fflush(f); std::fclose(f);
+}
 
 // ================================ THE WINDOW, AS CAPTURED ================================
 //
@@ -999,6 +1521,32 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && ple_stage();
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
+    // v100opt tpreplay: reset the diagnostic cursor for THIS capture. diag_ is one row (floats_per_row) per snapshot;
+    // a snapshot copies the live device buffer into diag_ with cudaMemcpyAsync(cs_), which cudaStreamBeginCapture
+    // records as a graph memcpy node - it runs at REPLAY time on the window's real values, never a host read during
+    // capture (the stale tpdump_fp path). diag_recs_ is rebuilt in the same order every capture, so its offsets match
+    // the cached executable graph. Inert (no node added, no allocation touched) when replay is off or diag_ is null.
+    diag_used_ = 0;
+    diag_recs_.clear();
+    diag_replay_on_ = false;
+    const int64_t floats_per_row = N;   // one diagnostic row holds one token-row of an N-wide buffer (HC*N buffers span several rows)
+    // v100opt tpquality: `voff` is this card's global vocabulary start for a head_logits snapshot (0 for every other
+    // snapshot); it travels in the DiagRec and out through the binary logits sidecar. A capture adds no node, no copy
+    // and no byte when the dump is off, exactly as before.
+    auto snap = [&](const char* tag, int64_t layer, int grp, int tokbase, int64_t ntok, int64_t stride, const float* src, int32_t voff = 0) {
+        if (!g_tpdump_replay || diag_ == nullptr || src == nullptr || ntok <= 0 || stride <= 0) return;
+        const size_t need = (size_t) ntok * (size_t) stride;   // floats for all tokbase..tokbase+ntok rows
+        if (diag_used_ + need > diag_cap_) return;             // out of diagnostic room: skip this snapshot only
+        diag_recs_.push_back(DiagRec{tag, layer, grp, tokbase, stride, diag_used_, voff});
+        if (cudaMemcpyAsync(diag_ + diag_used_, src, need * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+            diag_recs_.pop_back();      // best-effort: a failed copy must not corrupt the record table
+            (void) cudaGetLastError();
+            return;
+        }
+        diag_used_ += need;
+        diag_replay_on_ = true;
+    };
+    (void) floats_per_row;
     const int G = (split_ && T >= 2 && !batch_rec_) ? 2 : 1;   // a batch window is one group
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
     const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !g_qfuse() && one_token_self_commit();   // see Verifier::commit
@@ -1019,13 +1567,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (trace_m_ != nullptr) gpu_stamp(trace_m_, (int) ((l * kProfPer + i) * 2 + grp), cs);   // #649
     };
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
+    if (tp_rank_ >= 0) strata::kernels::tp_ring_tick(tp_rank_, cs);   // v100opt TP: one tick a window, before its sums
     // S26 STRATA_LFUSE=1: where the shared expert's gate / scale fusions apply (the paths they replace are the ones taken)
     auto lfuse_on = [&](int n) {
-        return g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch && n > 1 && n <= 8 &&
+        // C1: STRATA_SHARED_FUSE_N1=1 lifts the 2..8 window to 1..8; without it the lower bound is `n > 1` as today.
+        return g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch &&
+               n >= (g_shared_fuse_n1() ? 1 : 2) && n <= 8 &&
                shared_expert_native_bf16_enabled();
     };
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
     if (!batch_rec_) groups_[T] = G;
+    la_forked_ = false;   // v100opt laovl: this window has not forked the prediction branch yet; the end
+                         // join runs only if a la_predict_layer actually forked it (the sh_fork pattern).
     // Programmatic dependent launch (pdl.hpp; sm_90+, opt-in: STRATA_DF_PDL=1): the window's quantizations and dense
     // projections may start while the kernel before them finishes, loading their weights before they wait for its
     // output.  Only a launch whose predecessors in the graph are all kernels gets programmatic edges; every value is
@@ -1099,6 +1652,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              row_codes, row_groups, emb_, cs);
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
     }
+    // v100opt tpdiag4 (opt-in, default OFF, byte-identical when unset): the window's ENTRY state, before any
+    // layer/mixer runs - the staged token ids, the gathered embedding emb_ (per row, stride N) and the seeded
+    // residual R_ (stride HC*N) that every stage of this window starts from. On the whole-model path (lb_==0) R_
+    // is exactly the broadcast embedding - AFTER the graph runs. CAUTION (v100opt tpseed analysis): record_window
+    // runs inside cudaStreamBeginCapture/EndCapture (capture(): cudaStreamBeginCapture -> record_window), so during
+    // capture these kernels are RECORDED, never executed, and tpdump_fp's cudaMemcpy (legacy default stream) has no
+    // ordering with a real replay on the non-blocking cs_. So tok_/emb_gather/R_seed captured HERE read the buffer's
+    // residual state from the PREVIOUS window's replay (all zeros on the first capture, pos0=0). They do NOT show
+    // this window's seeded R_. Use STRATA_TPDUMP_VERIFY=1 (tpseed_eager) for a faithful eager gather+broadcast dump.
+    if (g_tpdump_path != nullptr && lb_ == 0 && !g_tpdump_replay) {
+        tpdump_tok(last_pos0_, T, tok_, tp_rank_, g_tpdump_path);
+        tpdump_fp("emb_gather", -1, 0, 0, T, N, emb_, tp_rank_, last_pos0_, g_tpdump_path);
+        tpdump_fp("R_seed", -1, 0, 0, T, (int64_t) HC * N, R_, tp_rank_, last_pos0_, g_tpdump_path);
+    }
+    // v100opt tpreplay: capture-safe post-replay snapshots of the same entry state. tok_ is staged before capture, so
+    // it is stable; emb_ and R_ are read from the live buffers at replay time via a graph memcpy node.
+    snap("entry_emb", -1, 0, 0, T, N, emb_);
+    snap("entry_R",  -1, 0, 0, T, (int64_t) HC * N, R_);
 
     // per-layer state indices (GDN and QSA layers are numbered separately)
     std::vector<int64_t> gdn_idx((size_t) g.n_layers, -1), qsa_idx((size_t) g.n_layers, -1);
@@ -1242,6 +1813,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     a.q8_cnt = qcnt_;
                     if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
                     else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
+                } else if (hc_sfnx_qfuse() && qcnt_ == nullptr) {   // v100opt P13: the sFNX read writes the q8_1 image itself
+                    if (half == 0) {
+                        a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
+                        if (n >= 2 && n <= 4 && hc_qil_on() && g_mmvq_il()) a.q8_il = xil_;   // v100opt P13
+                    } else if (strata::kernels::cpu::expert_layout().native) {
+                        a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;   // v100opt P13: same index as quantize_q8_1_rows
+                        a.q8_il = nullptr;
+                    }
                 }
             }
             if (strata::kernels::fused_gr_read_persist(fa, n, cs)) return false;   // STRATA_HC_PERSIST=1; q8_mixed is never set there
@@ -1249,6 +1828,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
+        // v100opt tpdiag3 (opt-in, default OFF): the layer's ENTRY residual R_ (Rt) and the attention-input
+        // mixed_ built from it by this gr_read_group, at the armed layer. Together with the attention out (gdn_*/
+        // qsa_* pre/post) and router_in this gives an ordered table; the first stage whose hash differs is where
+        // the whole-vs-TP path first diverges (priming/embedding vs attention vs ring sum).
+        if (g_tpdump_path != nullptr && tp_arm(l) && !g_tpdump_replay) {
+            tpdump_fp("residual_in", l, grp, tb, n, (int64_t) HC * N, Rt(tb), tp_rank_, last_pos0_, g_tpdump_path);
+            tpdump_fp("attn_in", l, grp, tb, n, N, mixed_ + tb * N, tp_rank_, last_pos0_, g_tpdump_path);
+        }
+        // v100opt tpreplay: capture-safe snapshots of the layer entry residual and the attention input. The residual
+        // buffer Rt(tb) spans HC*N per row (HC diagnostic rows); mixed_ is N wide (one row).
+        snap("residual_in", l, grp, tb, n, (int64_t) HC * N, Rt(tb));
+        snap("attn_in",     l, grp, tb, n, N, mixed_ + tb * N);
         {   // measurement only: STRATA_DUMMY_NODES=k adds k empty kernel nodes per layer (what one node costs in a window)
             static const int dummy = [] { const char* e = std::getenv("STRATA_DUMMY_NODES"); return e != nullptr ? std::atoi(e) : 0; }();
             for (int d = 0; d < dummy; ++d) gpu_noop(cs);
@@ -1260,6 +1851,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         stamp(l, 1, grp);
         float* xm = mixed_ + tb * N;
         bool il_ready = false;   // xil_ holds xq_'s interleaved copy (reset whenever xq_ is rewritten)
+        // v100opt P13: the sFNX read already wrote xil_'s interleaved copy (same guard that set a.q8_il)
+        if (q8_attn && hc_sfnx_qfuse() && qcnt_ == nullptr && n >= 2 && n <= 4 && hc_qil_on() && g_mmvq_il()) il_ready = true;
         // a projection input's q8_1 blocks and their interleaved copy in one launch (native_quantize_q8_1_il, the same
         // bytes): Turing default (+0.5..+1 % decode, two launches fewer per GDN layer and per QSA layer); STRATA_QIL=0 / 1
         // forces it off / on
@@ -1423,6 +2016,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
+                // v100opt tpdiag3 (opt-in, default OFF): GDN/attention out-projection, this card's partial BEFORE
+                // the inter-card ring sum and AFTER it, at the armed layer. pre==post on a whole-card ref; if the
+                // pre-ring partials already differ R vs TP the gap is born in attention/GDN, if only post-ring
+                // differs the gap is in the ring summation itself.
+                if (g_tpdump_path != nullptr && tp_arm(l) && !g_tpdump_replay) {
+                    tpdump_fp("gdn_out_pre", l, grp, tb, n, N, bo_ + tb * N, tp_rank_, last_pos0_, g_tpdump_path);
+                    if (tp_rank_ >= 0) strata::kernels::tp_ring_sum(tp_rank_, bo_ + tb * N, n, (int) ((l * 2 + 0) * 2 + grp), cs);   // v100opt TP
+                    tpdump_fp("gdn_out_post", l, grp, tb, n, N, bo_ + tb * N, tp_rank_, last_pos0_, g_tpdump_path);
+                } else {
+                    // v100opt tpreplay: bracket the GDN ring sum. "gdn_out_pre" is THIS card's partial BEFORE the
+                    // cross-card sum; "gdn_out_post" is the same buffer AFTER the sum (each rank reads only its own
+                    // card, after its own replay sync, so the two ranks' locals/received do not race).
+                    snap("gdn_out_pre", l, grp, tb, n, N, bo_ + tb * N);
+                    if (tp_rank_ >= 0) strata::kernels::tp_ring_sum(tp_rank_, bo_ + tb * N, n, (int) ((l * 2 + 0) * 2 + grp), cs);   // v100opt TP
+                    snap("gdn_out_post", l, grp, tb, n, N, bo_ + tb * N);
+                }
             } else {
                 // ======================= QSA =======================
                 const int64_t qi = qsa_idx[(size_t) l];
@@ -1792,6 +2401,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 14, grp);
                 quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
+                // v100opt tpdiag3 (opt-in, default OFF): QSA attention out-projection, this card's partial BEFORE
+                // and AFTER the inter-card ring sum, at the armed layer (mirror of the GDN site).
+                if (g_tpdump_path != nullptr && tp_arm(l) && !g_tpdump_replay) {
+                    tpdump_fp("qsa_out_pre", l, grp, tb, n, N, bo_ + tb * N, tp_rank_, last_pos0_, g_tpdump_path);
+                    if (tp_rank_ >= 0) strata::kernels::tp_ring_sum(tp_rank_, bo_ + tb * N, n, (int) ((l * 2 + 0) * 2 + grp), cs);   // v100opt TP
+                    tpdump_fp("qsa_out_post", l, grp, tb, n, N, bo_ + tb * N, tp_rank_, last_pos0_, g_tpdump_path);
+                } else {
+                    // v100opt tpreplay: bracket the QSA ring sum (mirror of the GDN site).
+                    snap("qsa_out_pre", l, grp, tb, n, N, bo_ + tb * N);
+                    if (tp_rank_ >= 0) strata::kernels::tp_ring_sum(tp_rank_, bo_ + tb * N, n, (int) ((l * 2 + 0) * 2 + grp), cs);   // v100opt TP
+                    snap("qsa_out_post", l, grp, tb, n, N, bo_ + tb * N);
+                }
             }
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
@@ -1820,7 +2441,30 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
         bool sg_ready = false;
-        if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
+        // C2+C3 (spec-c2c3, opt-in STRATA_ROUTER_FUSE=1, default OFF): one kernel for the window's top-10 + residency
+        // plan + doorbell (see native_router.cu).  OFF or when any path would read ids_/w_ between the router and the
+        // plan (STRATA_ROUTE_PRIOR, STRATA_ROUTE_RESIDENT), replace the device plan (ar_on), use the host plan/doorbell
+        // chain (remote_opt_, always_publish_, g_doorbell_store), run the la-predict side kernels, or on HIP: the
+        // original three launches run unchanged.  The worker decides nothing about speed; the parent measures.
+        static const bool router_fuse_env = [] { const char* v = std::getenv("STRATA_ROUTER_FUSE"); return v != nullptr && std::atoi(v) != 0; }();
+        static const bool gpu_router_fuse_env = [] { const char* v = std::getenv("STRATA_GPU_ROUTER_FUSE"); return v != nullptr && v[0] == '1'; }();
+        static const float router_fuse_prior = [] { const char* v = std::getenv("STRATA_ROUTE_PRIOR"); return v ? (float) std::atof(v) : 0.0f; }();   // same read as the static below
+        bool router_fuse = false;
+        bool gpu_router_fuse = false;
+#if !defined(STRATA_USE_HIP)
+        router_fuse = router_fuse_env && dec_batch && w_router != nullptr && native_router_enabled() &&
+                      n >= (g_shared_fuse_n1() ? 1 : 2) && n <= 8 && NE == 512 && K == 10 &&
+                      device_plan_ && !ar_on() && !remote_opt_ && !always_publish_ && !la_.on() &&
+                      router_fuse_prior <= 0.0f && route_resident_cfg().margin <= 0.0f &&
+                      hits_.d_res != nullptr && hits_.cache_base != nullptr;
+        gpu_router_fuse = gpu_router_fuse_env && gpu_plan_ && dec_batch && w_router != nullptr && native_router_enabled() &&
+                          n >= 1 && n <= 8 && NE == 512 && K == 10 && !ar_on() && !remote_opt_ && !la_.on() &&
+                          router_fuse_prior <= 0.0f && route_resident_cfg().margin <= 0.0f &&
+                          hits_.d_res != nullptr && hits_.cache_base != nullptr;
+#endif
+        // C1: STRATA_SHARED_FUSE_N1=1 lets the 1..8 router run at n==1 too (route_multi and the rows GEMV are bitwise
+        // the single-token calls; without the flag the lower bound is `n > 1` as today).
+        if (dec_batch && n >= ((g_shared_fuse_n1() || gpu_router_fuse) ? 1 : 2) && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
             try {
                 if (w_sgi != nullptr)
                     sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
@@ -1829,7 +2473,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
-                native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                if (!router_fuse && !gpu_router_fuse)   // C2+C3 / GPU_ROUTER_FUSE: fused into top10_*_bell below
+                    native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                // v100opt tpdiag2 (opt-in, default OFF): at the armed layer, fingerprint the router GEMV's INPUT
+                // (mixed_ row per token) and the router logits BEFORE top-k, tagged per rank/pos. Same routed ids
+                // but different router weights can only come from one of these two buffers differing - this decides
+                // whether the divergence is upstream (input already differs) or in the router gemv numerics.
+                if (g_tpdump_path != nullptr && tp_arm(l)) {
+                    tpdump_fp("router_in", l, grp, tb, n, N, mixed_ + tb * N, tp_rank_, last_pos0_, g_tpdump_path);
+                    tpdump_fp("router_logits", l, grp, tb, n, NE, logits_ + tb * NE, tp_rank_, last_pos0_, g_tpdump_path);
+                }
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
 #if defined(STRATA_HIP_GFX906)
         } else if (dec_batch) {
@@ -1859,10 +2512,54 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                       rr_stats_ != nullptr ? rr_stats_ + (n <= 8 ? 4 : 0) : nullptr, cs);
             } catch (const std::exception& e) { err = "verify route-resident: " + std::string(e.what()); return false; }
         }
+        // v100opt laingraph (spec-la-ingraph, opt-in, default OFF and then never reached): with l's MoE
+        // input ready and before the doorbell, the target routers l+1 and l+2 run over the SAME rows of
+        // mixed_ through the already validated la_gemv_kernel / la_topk_d_kernel, and their ids plus this
+        // window's epoch land in the mapped table.  Nothing here reads them back: the real router, the plan
+        // and the doorbell are exactly what they were.  Never a wait, never a copy-ahead, no Foresight.
+        if (la_.on()) la_predict_layer(l, tb, n, cs, la_cs_ != nullptr ? la_slot_for(l, grp) : nullptr);
         if (ar_on()) {
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
+        } else if (router_fuse) {   // C2+C3 (STRATA_ROUTER_FUSE=1): top-10 + the group's device plan + the doorbell, one launch.
+            // ids_/w_ and the plan are written first; the fanion (m_seq_) rises strictly after them, as in the chain.
+            try {
+                native_router_top10_plan_bell(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
+                                              hits_.d_res + l * g.n_expert, (int) g.n_expert, hits_.cache_base,
+                                              slot_off_d_, (long long) hits_.blob,
+                                              plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
+                                              skip_ + grp, (uint32_t) ((l - lb_) * G + grp + 1),
+                                              xm, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
+            } catch (const std::exception& e) { err = "verify router-fuse: " + std::string(e.what()); return false; }
+            if (sh_fork_late) {   // same fork point as the unfused chain: after the publish, so the shared expert's
+                cudaEventRecord(ev_fork_, cs);   // stream (sh_cs_) never runs ahead of xm's producers on cs
+                cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
+            }
+        } else if (gpu_router_fuse) {
+            try {
+                native_router_top10_hybrid_bell(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
+                                                hits_.d_res + l * g.n_expert, (int) g.n_expert, hits_.cache_base,
+                                                slot_off_d_, (long long) hits_.blob,
+                                                plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
+                                                skip_ + grp, (uint32_t) ((l - lb_) * G + grp + 1),
+                                                xm, (int64_t) n * N, m_x_ + tb * N, m_ids_ + ids_off(l, tb), m_seq_, cs);
+            } catch (const std::exception& e) { err = "verify gpu-router-fuse: " + std::string(e.what()); return false; }
+            if (sh_fork_late) {
+                cudaEventRecord(ev_fork_, cs);
+                cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
+            }
+        } else if (gpu_plan_) {
+            hybrid_plan_doorbell(xm, ids_ + tb * K, n * (int) K, (int) K, (int64_t) n * N,
+                                 hits_.d_res + l * g.n_expert, (int) g.n_expert, hits_.cache_base, slot_off_d_,
+                                 (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
+                                 (long long) max_t_ * K, m_x_ + tb * N, m_ids_ + ids_off(l, tb), m_seq_,
+                                 skip_ + grp, (uint32_t) ((l - lb_) * G + grp + 1), cs);
+            if (sh_fork_late) {
+                cudaEventRecord(ev_fork_, cs);
+                cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
+            }
         } else {
             if (device_plan_)   // E-6: every routed expert resident: this group's plan without the host
                 resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
@@ -1914,8 +2611,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
             }
             try {
-                shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
-                                    sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
+                shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff_shexp,
+                                    sh_up_ + (size_t) tb * g.n_ff_shexp, sh_g_ + tb, shared_ + tb * N, N, g.n_ff_shexp, sh_stream,
                                     qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
                                     (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0));
                 sg_gated_[grp] = sg_ready;
@@ -1963,7 +2660,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (lay.native) {
                 // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
                 const auto& f = lay.fmt[(size_t) l];
-                const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                // v100opt TP E3a: on a TP card the resident blobs are HALF width (FF cols 0..319). The ref card
+                // (tp_rank_ < 0) keeps the whole n_ff, so the default engine path is unchanged.
+                const int64_t e_ff = (tp_rank_ >= 0) ? (f.n_ff / 2) : f.n_ff;
+                const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, e_ff);
                 native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                                       nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
             } else {
@@ -1976,6 +2676,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, parts_out);
             stamp(l, 20, grp);
+        } else if (gpu_plan_) {
+            // v100opt STRATA_GPU_PLAN=1: plan already built on device by hybrid_plan_doorbell (zero waitA, zero plan copy, zero PCIe nodes)
+            stamp(l, 19, grp);
+            grouped(p_ptr, p_start, p_counts, 0, hit_out);
+            stamp(l, 20, grp);
+            stamp(l, 21, grp);
+            stamp(l, 22, grp);
+            if (l == 0 && ss.ple.ready() && ple_stage())
+                wait_flag_ge(m_flag_, ring, cs);   // layer 0 must wait for host PLE gather before layer 1 reads m_ple_
+            else
+                wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
+            stamp(l, 23, grp);
+            hits_in_combine = moe_fuse_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n >= 1 &&
+                              native_moe_combine_enabled() && n <= 8 &&
+                              native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
+            if (hits_in_combine) {
+                copy_miss_rows_from_mapped_unless(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+                                                  p_dst, p_counts + 1, skip_ + grp, ring, cs);
+            } else {
+                copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N, p_dst, p_counts + 1, cs);
+                moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+            }
         } else {
             if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
                 wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs);
@@ -1994,21 +2716,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, hit_out);
             stamp(l, 20, grp);
-            if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
-            else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
-                wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
-            else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
-            if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
-                const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
-                uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
-                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
-                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+            if (!skip_pcie_graph_on() || m_bal_ != nullptr) {
+                if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
+                else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
+                    wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
+                else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
+                if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
+                    const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+                    uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
+                    fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
+                    rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+                }
+                stamp(l, 21, grp);
+                // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
+                // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
+                grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out);
+                stamp(l, 22, grp);
+            } else {
+                stamp(l, 21, grp);
+                stamp(l, 22, grp);
             }
-            stamp(l, 21, grp);
-            // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
-            // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-            grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out);
-            stamp(l, 22, grp);
             if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
@@ -2034,7 +2761,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             }
             // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
-            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
+            hits_in_combine = moe_fuse_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                               native_moe_combine_enabled() && n <= 8 &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
@@ -2051,8 +2778,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         } else
         if (hits_in_combine) {
             try {
-                native_moe_combine_multi_hits_added(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
-                                                    shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
+                if (gpu_plan_)
+                    native_moe_combine_multi_hits_select(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
+                                                         shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
+                else
+                    native_moe_combine_multi_hits_added(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
+                                                        shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
         } else
         if (dec_batch && n > 1 && native_moe_combine_enabled()) {   // one launch for the window's rows
@@ -2067,6 +2798,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
+        // v100opt tpdiag (opt-in, default OFF, byte-identical when unset): for ONE target layer, the routed ids +
+        // router weights + residency kind (whole-GPU/half-GPU-resident/whole-CPU-miss) and this card's MoE output
+        // vector (bo_, read before the ring merge), so a resident expert's whole GPU output vs the sum of the two
+        // cards' half outputs is separable, and a whole CPU miss is distinguishable from a resident slot.
+        if (g_tpdump_path != nullptr && tp_arm(l) && !g_tpdump_replay)
+            tpdump_moe(l, grp, tb, n, K, N, ids_ + tb * K, w_ + tb * K, bo_ + tb * N, hits_.h_res, g.n_expert, tp_rank_, g_tpdump_path);
+        // v100opt tpdiag2 (opt-in, default OFF): this card's MoE partial output BEFORE the inter-card ring sum,
+        // at the armed layer. On the single-card reference tp_rank<0 so this is the whole MoE output for that layer.
+        if (g_tpdump_path != nullptr && tp_arm(l) && !g_tpdump_replay) {
+            tpdump_fp("moe_partial", l, grp, tb, n, N, bo_ + tb * N, tp_rank_, last_pos0_, g_tpdump_path);
+            if (tp_rank_ >= 0) strata::kernels::tp_ring_sum(tp_rank_, bo_ + tb * N, n, (int) ((l * 2 + 1) * 2 + grp), cs);   // v100opt TP: MoE partial
+            tpdump_fp("moe_out_post", l, grp, tb, n, N, bo_ + tb * N, tp_rank_, last_pos0_, g_tpdump_path);
+        }
+        else {
+            // v100opt tpreplay: bracket the MoE ring sum. "moe_partial" is this card's routed+shared MoE output
+            // BEFORE the cross-card sum; "moe_out_post" is the same buffer AFTER the sum. Each rank reads its own
+            // card's pre/post after its own replay sync, so the locals/received compare across the two TP dumps
+            // without a race (no rank reads the other's memory).
+            snap("moe_partial", l, grp, tb, n, N, bo_ + tb * N);
+            if (tp_rank_ >= 0) strata::kernels::tp_ring_sum(tp_rank_, bo_ + tb * N, n, (int) ((l * 2 + 1) * 2 + grp), cs);   // v100opt TP: MoE partial (E2: no routed CPU/PCIe share yet)
+            snap("moe_out_post", l, grp, tb, n, N, bo_ + tb * N);
+        }
         stamp(l, 24, grp);
         if (l == g.n_layers - 1) {
             if (!fuse_head_gr) {
@@ -2087,6 +2840,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!post(l, grp)) return false;
             if (l + 1 < le_ && !pre(l + 1, grp)) return false;
         }
+    // v100opt laovl (LA-INGRAPH-OVERLAP): rejoin the prediction branch here, immediately after the window's
+    // layer loop and BEFORE any early return (the layer-split handoff below returns without a head).  la_cs_
+    // is launched ONLY by la_predict_layer inside post(), so after this loop nothing more runs on it: the
+    // join covers every exit path (handoff return, head fall-through, the normal tail) and runs after the
+    // side chain's last kernel, before cudaStreamEndCapture.  A forked captured stream that is not rejoined
+    // makes cudaStreamEndCapture fail with "capturing stream has unjoined work" - which is what a split stage
+    // (le_ < n_layers) hit on its first window.  It joins only when a la_predict_layer actually forked
+    // la_cs_ this window (the sh_fork pattern), so with the milestone OFF, or a window that recorded no
+    // prediction, nothing changes.  After this join, d_logits/d_ids_dev are proven finished for THIS window
+    // before the next window's graph launch can reuse them.
+    if (la_forked_ && la_cs_ != nullptr && la_join_ != nullptr) {
+        if (cudaEventRecord(la_join_, la_cs_) != cudaSuccess ||
+            cudaStreamWaitEvent(cs, la_join_, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "verify: la-ingraph overlap join failed";
+            return false;
+        }
+    }
     if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         float* hout = hand_out_ + (size_t) hrow0 * HB;
         if (hflag_out_d_ != nullptr && !batch_rec_) {   // the overlapped split: payload + the next stage's flag
@@ -2183,6 +2954,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
+        if (tp_rank_ >= 0 && head_ != nullptr && head_->loaded()) {   // v100opt TP: argmax over the two half-vocabularies
+            strata::kernels::tp_ring_pick(tp_rank_, head_logits_, T, (int) n_vocab_, (int) head_->vocab_offset(), (int) g.n_vocab,
+                                          m_out_, cs);
+        } else
         if (argmax_rows_wanted()) {   // sm_80 to sm_89: the pick over many blocks a row (bitwise the one-block kernel's)
             argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs);
         } else {
@@ -2193,6 +2968,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
         if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
+        // v100opt tpdiag (opt-in, default OFF, byte-identical when unset): the window's raw head logits per row,
+        // read before the next token is fed back and before any stop check, plus the picked token. Covers the
+        // single-card reference (win(0)) and the two-card TP (win(1)) through the same run().
+        if (g_tpdump_path != nullptr && !g_tpdump_replay) {
+            const int64_t tp_voff = (tp_rank_ >= 0 && head_ != nullptr && head_->loaded()) ? head_->vocab_offset() : 0;
+            tpdump_logits(T, last_pos0_, head_logits_, m_out_, n_vocab_, tp_voff, tp_rank_, g_tpdump_path, g_tpdump_topk);
+        }
+        // v100opt tpreplay: the window's head logits after the pick/ring, as a post-replay snapshot. On a TP card
+        // n_vocab_ is the card's half-vocabulary; the picked token itself comes from the engine's out[] line.
+        // v100opt tpquality: the snapshot carries the card's vocabulary start (0 on the whole-card reference), so the
+        // binary sidecar's two TP half rows stitch back into the full vocabulary in bin-tpquality.
+        const int32_t snap_voff = (tp_rank_ >= 0 && head_ != nullptr && head_->loaded()) ? (int32_t) head_->vocab_offset() : 0;
+        snap("head_logits", g.n_layers, 0, 0, T, n_vocab_, head_logits_, snap_voff);
     }
     stamp(g.n_layers, 1, 0);
     return true;
@@ -2202,7 +2990,7 @@ std::string Verifier::profile_report() {
     if (!prof_on_ || prof_windows_ == 0) return std::string();
     static const char* names[kProfPer] = {"-", "hc-read0", "q8+qkv/q-idx gemv", "conv", "ab", "z", "rec", "q8+kv-idx",
                                           "k/v+norm-rope", "kv+idx append", "q+q-idx", "scores+topk", "kv-resolve",
-                                          "attention", "gate", "", "out-proj", "router+plan+bell", "shared+quant",
+                                          "attention", "gate", "hc1 read (sFNX)", "out-proj", "router+plan+bell", "shared+quant",
                                           "waitA", "VRAM hits", "waitB", "PCIe grp", "waitCPU", "copy+combine",
                                           "(gap)", "head", "  hc0 norm", "  hc0 down", "  hc0 up", "  hc1 norm", "  hc1 down", "  hc1 up"};
     std::string out;
@@ -2337,6 +3125,31 @@ bool Verifier::capture(int T, std::string& err) {
         std::sort(v.rbegin(), v.rend());
         std::fprintf(stderr, "strata verify: the %d-token window graph has %zu nodes:", T, nn);
         for (size_t i = 0; i < v.size() && i < 40; ++i) std::fprintf(stderr, " %d x %.60s;", v[i].first, v[i].second.c_str());
+        if (std::atoi(std::getenv("STRATA_VERIFY_NODES")) >= 2) {   // v100opt P12: every node in graph order
+            int dev = -1;
+            (void) cudaGetDevice(&dev);
+            for (size_t i = 0; i < nn; ++i) {
+                cudaGraphNodeType ty;
+                cudaGraphNodeGetType(nodes[i], &ty);
+                if (ty != cudaGraphNodeTypeKernel) {
+                    std::fprintf(stderr, "strata node T%d dev%d #%zu type%d\n", T, dev, i, (int) ty);
+                    continue;
+                }
+                cudaKernelNodeParams kp{};
+                const char* fn = nullptr;
+                if (cudaGraphKernelNodeGetParams(nodes[i], &kp) == cudaSuccess) {
+#if CUDART_VERSION >= 12030
+                    if (cudaFuncGetName(&fn, kp.func) != cudaSuccess) fn = nullptr;
+#endif
+                }
+                int dst = 0;
+                char* dm = fn ? abi::__cxa_demangle(fn, nullptr, nullptr, &dst) : nullptr;
+                std::fprintf(stderr, "strata node T%d dev%d #%zu grid %u,%u,%u block %u,%u,%u smem %u %s\n", T, dev, i,
+                             kp.gridDim.x, kp.gridDim.y, kp.gridDim.z, kp.blockDim.x, kp.blockDim.y, kp.blockDim.z,
+                             kp.sharedMemBytes, (dm && dst == 0) ? dm : (fn ? fn : "?"));
+                std::free(dm);
+            }
+        }
         std::fprintf(stderr, "\n");
 #if CUDART_VERSION >= 12030   // the programmatic (PDL) edges: CUDA allows them only from a kernel node to a kernel node
         size_t ne = 0;
@@ -2569,6 +3382,12 @@ void Verifier::accumulate_profile(const unsigned long long* stamps) {
                 prof_sum_[kind][31] += d1;
                 prof_sum_[kind][32] += u1;
                 prof_sum_[kind][17] -= gap(at(l, 32), at(l, 16));
+            } else if (at(l, 30) == 0 && at(l, 31) == 0) {
+                // v100opt P6: the sFNX read (STRATA_HC_SFNX=1) stamps nothing itself: its whole FFN-side read, 16 to 32,
+                // goes to column 15 instead of the router's
+                const double r1 = gap(at(l, 32), at(l, 16));
+                prof_sum_[kind][15] += r1;
+                prof_sum_[kind][17] -= r1;
             }
         }
         if (l + 1 < le_) prof_sum_[kind][25] += gap(at(l + 1, 0), at(l, 24));
@@ -2631,7 +3450,9 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     ms_host += ms_since(t0);
     if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    la_.begin_window();   // v100opt laingraph: this window's epoch, published before cudaGraphLaunch
     // 0.1.43: the same gate run() applies before it launches (the adaptive tier's copies land first)
+
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
@@ -2696,7 +3517,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         VDBG("staged; launching\n");
         if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
         if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+        la_.begin_window();   // v100opt laingraph: this window's epoch, published before cudaGraphLaunch
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
+
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -2819,7 +3642,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         progress_at("verify window: the CPU experts of layer", l);
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
         if (pool != nullptr)
-            pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
+            pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + ids_off(l, tb), n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
         if (remote_opt_) remote_opt_->end();
         VDBG("layer %lld served\n", (long long) l);
@@ -2835,7 +3658,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             bal_np_[bi] = bal_ok_[bi] ? sink_.counts[2] : 0;
             sink_.cpu_jobs = 0;
         }
-        if (*(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
+        if (!gpu_plan_ && *(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
             sink_.counts[2] = 0;
@@ -2877,6 +3700,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         if (!ok) return false;
         if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+        tpreplay_emit(T, pos0);   // v100opt tpreplay: diag_ readout after the chain's post-replay sync
         if (handoff_failed(err)) return false;   // a middle stage of three or more: its own hand-in
         if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871, as below
             *(volatile uint32_t*) h_plan_err_ = 0;
@@ -2904,6 +3728,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const cudaError_t se = cudaStreamSynchronize(cs_);
     trace_ev("SYNCED", -1, -1, (int64_t) se);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+    // v100opt tpseed (STRATA_TPDUMP_VERIFY=1): faithful window-entry dump, AFTER the graph ran and synced on cs_.
+    // The entry buffers are still intact: gather_dev wrote emb_, broadcast_streams wrote R_ (4 copies of emb_ per
+    // row). No later kernel wrote emb_ (only R_ changes). R_ row t starts at R_ + t*HC*N. HC streams of identical
+    // emb[t*N..N]: R_[t*HC*N + i] == emb_[t*N + i%N] for every i. If R_seed differs across arms, the divergence
+    // is in gather_dev (same tokens, different table) or in the eager stream-ordering of this arm.
+    if (g_tpdump_path != nullptr && g_tpdump_verify && lb_ == 0)
+        tpseed_eager(T, tokens, *g_, *wt_, err);   // re-gather on scratch, broadcast, dump, host-check; no serving buffers
+    tpreplay_emit(T, pos0);   // v100opt tpreplay: diag_ readout, AFTER the graph ran and synced on cs_ (post-replay)
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
     if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
         *(volatile uint32_t*) h_plan_err_ = 0;
@@ -3038,7 +3870,7 @@ void Verifier::raise_flag(uint32_t* flag, uint32_t value) {
 void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes) {
     Verifier* v = (Verifier*) ctx;
     const uint32_t want = v->cur_layer_ + 1;
-    if (n <= 0) { raise_flag(v->h_flagB_, want); return; }
+    if (n <= 0) { if (!skip_pcie_graph_on()) raise_flag(v->h_flagB_, want); return; }
     v->copy_used_ = true;
     uint8_t* stage = (uint8_t*) v->sink_.staging;                  // this group's half in a split window
     // STRATA_DMA_BATCH (midhatn's #807, F12): the group's independent uploads as one cudaMemcpyBatchAsync.  Mode 0 is
@@ -4012,11 +4844,22 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_T_ = T;
     fl_k_ = 0;
     fl_total_ = (le_ - lb_) * G;
+    fl_plan_pending_ = false;
     fl_prof_ = prof_on_ && G == 1 && prof_pin_ != nullptr;
     if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
     std::atomic_thread_fence(std::memory_order_seq_cst);
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
+    // v100opt laingraph (spec-la-ingraph): --pipeline-windows 2 launches its window HERE (pl_launch), not
+    // through prelaunch()/run().  begin_window() advances the mapped epoch exactly once per launched window,
+    // just before this cudaGraphLaunch, so the captured publish kernel reads a non-zero epoch (the doorbell's
+    // mapped word) instead of the capture-time 0.  commit_exec_ (pl_commit_async) is a separate graph that
+    // carries no in-graph predictor, so it is not a second window and needs no second increment; prelaunch
+    // and run are the non-pipelined path and are not used here.  OFF: begin_window() is a no-op.
+    la_.begin_window();
+    if (la_.on() && la_.trace())
+        std::fprintf(stderr, "strata la-ingraph: launch inst=%p epoch=%u graph=%p T=%d\n",
+                     (void*)&la_, la_.epoch(), (void*)exec_[T], T);
     const cudaError_t le = cudaGraphLaunch(exec_[T], cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
@@ -4094,15 +4937,16 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         set_plan_slot(grp);
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window (pipelined): the CPU experts of layer", l);
+        if (pool == nullptr) fl_plan_pending_ = false;
         if (pool != nullptr)
-            pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
+            pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + ids_off(l, tb), n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", fl_k_, l,
                               (int64_t) ms_since(b));
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         _mm_sfence();
-        if (*(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
+        if (!gpu_plan_ && *(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
             sink_.counts[2] = 0;
@@ -4118,6 +4962,138 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         ms_pool += ms_since(b);
         fl_since_ms_ = fl_flush_ms_ = now_ms();
     }
+    return 1;
+}
+
+int Verifier::service_plan(PoolMultiFn plan_pool, void* user, const bool* last_any_cpu, std::string& err) {
+    if (!fl_active_) return 1;
+    if (fl_k_ >= fl_total_) return 1;
+    if (fl_plan_pending_) return 0;
+    if (!ar_on() && *(volatile uint32_t*) h_seq_ < (uint32_t) (fl_k_ + 1)) {
+        const double now = now_ms();
+        if (now - fl_flush_ms_ <= 2.0 && now - fl_since_ms_ <= 20000.0) return 0;
+    }
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    const int T = fl_T_;
+    auto gather_ple = [&]() -> bool {
+        if (!fl_ple_) return true;
+        const Clock::time_point tp = Clock::now();
+        if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        _mm_sfence();
+        ms_host += ms_since(tp);
+        return true;
+    };
+    if (ar_on()) {
+        if (!gather_ple()) return -1;
+        *(volatile uint32_t*) h_flag_ = 1;
+        fl_k_ = fl_total_;
+        progress_tick();
+        return 1;
+    }
+    const int G = groups_[T] > 0 ? groups_[T] : 1;
+    const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
+    while (fl_k_ < fl_total_) {
+        const int64_t l = lb_ + fl_k_ / G;
+        const uint32_t want = (uint32_t) (fl_k_ + 1);
+        if (*(volatile uint32_t*) h_seq_ < want) {
+            const double now = now_ms();
+            if (now - fl_flush_ms_ > 2.0) {
+                const OnDevice on_device(device_);
+                fl_flush_ms_ = now;
+                const cudaError_t q = cudaEventQuery(ev_done_);
+                if (q != cudaErrorNotReady && *(volatile uint32_t*) h_seq_ < want) {
+                    trace_ev("NEVER-RANG", fl_k_, l, (int64_t) q);
+                    err = "verify: layer " + std::to_string(l) + " never rang (" +
+                          (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
+                    return -1;
+                }
+                (void) cudaStreamQuery(cs_);
+            }
+            if (now - fl_since_ms_ > 20000.0) {
+                trace_ev("TIMEOUT", fl_k_, l, 0);
+                err = "verify: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000));
+                return -1;
+            }
+            return 0;
+        }
+        fl_plan_b_ = Clock::now();
+        ms_wait += now_ms() - fl_since_ms_;
+        const int grp = (int) (fl_k_ % G);
+        cur_layer_ = want - 1;
+        set_plan_slot(grp);
+        const int tb = gtb[grp], n = gte[grp] - gtb[grp];
+        if (plan_pool != nullptr) {
+            if (!gpu_plan_ && sink_.pcie_mode == 0 && !skip_pcie_graph_on()) {
+                const OnDevice on_device(device_);
+                plan_pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + ids_off(l, tb), n, ss.k,
+                          h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
+            } else {
+                plan_pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + ids_off(l, tb), n, ss.k,
+                          h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
+            }
+        }
+        if (!gpu_plan_) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            _mm_sfence();
+            if (*(volatile uint32_t*) h_flagA_ != want) {
+                sink_.counts[0] = 0;
+                sink_.counts[1] = 0;
+                sink_.counts[2] = 0;
+                sink_.start[0] = 0;
+                sink_.start2[0] = 0;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                *(volatile uint32_t*) h_flagA_ = want;
+                if (!skip_pcie_graph_on()) raise_flag(h_flagB_, want);
+            }
+        }
+        if (plan_pool != nullptr && last_any_cpu != nullptr && *last_any_cpu) {
+            fl_plan_pending_ = true;
+            return 0;   // GPU is unblocked from waitA; CPU experts deferred to service_cpu_one()
+        }
+        // Zero CPU misses on this layer: finish immediately without stalling behind another GPU's CPU work
+        if (fl_k_ == 0 && !gather_ple()) return -1;
+        if (!gpu_plan_ || fl_k_ == 0) *(volatile uint32_t*) h_flag_ = want;
+        ++fl_k_;
+        ms_pool += ms_since(fl_plan_b_);
+        fl_since_ms_ = fl_flush_ms_ = now_ms();
+    }
+    return 1;
+}
+
+int Verifier::service_cpu_one(PoolMultiFn cpu_pool, void* user, std::string& err) {
+    if (!fl_active_ || !fl_plan_pending_ || fl_k_ >= fl_total_) return 0;
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    const int T = fl_T_;
+    const int G = groups_[T] > 0 ? groups_[T] : 1;
+    const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
+    const int64_t l = lb_ + fl_k_ / G;
+    const uint32_t want = (uint32_t) (fl_k_ + 1);
+    const int grp = (int) (fl_k_ % G);
+    cur_layer_ = want - 1;
+    set_plan_slot(grp);
+    const int tb = gtb[grp], n = gte[grp] - gtb[grp];
+    progress_at("verify window (pipelined): the CPU experts of layer", l);
+    if (cpu_pool != nullptr)
+        cpu_pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + ids_off(l, tb), n, ss.k,
+                 h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
+    progress_tick();
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    _mm_sfence();
+    if (fl_k_ == 0 && fl_ple_) {
+        const Clock::time_point tp = Clock::now();
+        if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return -1;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        _mm_sfence();
+        ms_host += ms_since(tp);
+    }
+    *(volatile uint32_t*) h_flag_ = want;
+    fl_plan_pending_ = false;
+    ++fl_k_;
+    ms_pool += ms_since(fl_plan_b_);
+    fl_since_ms_ = fl_flush_ms_ = now_ms();
     return 1;
 }
 

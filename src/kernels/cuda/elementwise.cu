@@ -296,6 +296,37 @@ void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* ds
     copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
         (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, (const volatile uint32_t*) flag, value);
 }
+namespace {
+__global__ void copy_miss_rows_unless_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
+                                             const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count,
+                                             const uint32_t* __restrict__ skip, uint32_t skip_val) {
+    if (skip != nullptr && *skip == skip_val) return;
+    const int row = blockIdx.x;
+    __shared__ int hit;
+    if (threadIdx.x == 0) {
+        int h = 0;
+        const int c = *count;
+        for (int i = 0; i < c; ++i) h |= (hit_rows[i] == row);
+        hit = h;
+    }
+    __syncthreads();
+    if (hit) return;
+    float4* d = dst + (int64_t) row * row4;
+    const volatile float4* sr = src + (int64_t) row * row4;
+    for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = const_cast<const float4*>(sr)[i];
+}
+}  // namespace
+void copy_miss_rows_from_mapped_unless(float* dst, const float* src, int64_t rows, int64_t width,
+                                       const int32_t* hit_rows, const int32_t* count,
+                                       const uint32_t* skip, uint32_t skip_val, void* stream) {
+    if (rows <= 0) return;
+    if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+        std::fprintf(stderr, "copy_miss_rows_from_mapped_unless: width must be a multiple of 4 and both pointers 16-byte aligned\n");
+        std::exit(1);
+    }
+    copy_miss_rows_unless_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
+        (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, skip, skip_val);
+}
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
     if ((n & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {

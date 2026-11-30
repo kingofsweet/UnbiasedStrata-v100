@@ -39,14 +39,26 @@ struct ForesightSwap {
         bool ready = false;                  ///< the copy has landed (dispatch thread only)
         bool loading = false;                ///< a copy is assigned and not yet seen landed (dispatch thread only)
         std::atomic<bool> issued{false};     ///< the filler has queued the copy and recorded `ev`
+        std::atomic<bool> verifying{false};  ///< v100opt fsdiag: a verify read-back is in flight (smu_ free during it)
         uint64_t last_ref = 0;               ///< finished-window count when a plan last pointed here
         unsigned long long dptr = 0;         ///< the slot's device address
         const uint8_t* src = nullptr;        ///< the host blob being copied in
         uint64_t bytes = 0;
         void* ev = nullptr;                  ///< cudaEvent_t on the layer's card
+        bool predicted = false;              ///< v100opt fsmin: this slot holds a predicted copy (anti-churn key)
+        bool used = false;                   ///< v100opt fsmin: the slot's copy has already been served (anti-churn key)
+        bool counted = false;                ///< fsmin: its copy is counted in this card's predicted inflight
     };
 
     int slots = 0, budget = 32, admit = 1, depth = 4;
+    // v100opt fsmin (STRATA_FS_MINIMAL=1): the rare-prediction policy.  OFF (the default) keeps every field below
+    // inactive: request_locked / fill_loop take no new branch, so the swap behaves byte-identically to bin-fsm3.
+    bool minimal = false;                    ///< STRATA_FS_MINIMAL=1: rank-major rare predictions with per-card inflight
+    int min_ranks = 2;                       ///< STRATA_FS_MIN_RANKS (default 2): publish only these prediction ranks
+    int min_per_layer = 2;                   ///< STRATA_FS_MIN_PER_LAYER (default 2): max ids published per layer
+    int min_inflight = 1;                    ///< STRATA_FS_MIN_INFLIGHT (default 1): max predicted copies queued+running per card
+    int min_keep = 4;                        ///< STRATA_FS_MIN_KEEP_WINDOWS (default 4): how long an unused predicted slot is kept
+    bool min_stale_drop = true;              ///< fsminstale STRATA_FS_MIN_STALE=0/1 (default 1: the fsmin stale rule drops the copy; 0: staleness measured only, never dropped)
     int64_t n_layers = 0, n_expert = 0;
     std::unique_ptr<Slot[]> slot;            ///< n_layers x slots
     std::vector<int16_t> where;              ///< (layer, expert) -> slot in its layer, -1
@@ -58,13 +70,44 @@ struct ForesightSwap {
     std::vector<int> card_dev;
     std::vector<uint64_t> card_round;
     std::vector<int> card_used;
+    std::vector<int> card_inflight_min;          ///< fsmin: predicted copies queued+running per card (under smu_)
+    std::vector<std::vector<int32_t>> card_pred_idx;   ///< fsminfix: per-card slot indices of counted predictions, reaped under smu_ to free inflight at completion/abandon
+    std::unique_ptr<std::atomic<int64_t>[]> card_at_layer; ///< fsmin: the dispatch's current layer per card (the worker's stale drop)
     std::atomic<uint64_t> completed{0};      ///< finished verify windows (the serve loops count them)
     std::atomic<bool> failed{false};
     // counters (dispatch thread)
     uint64_t hits = 0, copies = 0, busy = 0, over_budget = 0, pending = 0, predicted = 0;   // (under smu_)
+    // v100opt lacopy (LA-INGRAPH-COPY): the copy-arm accounting, always on but never gating a path.  They
+    // only move on the PREDICTED copies (predict()/request_locked(predicted=true)); real misses (note_miss)
+    // leave them untouched.  pred_used = a predicted copy later served by take(); pred_expired = a predicted
+    // copy dropped before H2D or reclaimed unused before ever being served; pred_bytes = the byte traffic of
+    // the predicted copies that entered the queue.  Report() prints them only when predicted > 0, so a run
+    // without any predicted copy (the default, or FS off) keeps its report byte-identical.
+    uint64_t pred_used = 0;       // predicted copies served from the swap space
+    uint64_t pred_expired = 0;    // predicted copies dropped before H2D or reclaimed unused
+    uint64_t pred_bytes = 0;      // bytes of predicted copies that entered the queue (PCIe traffic)
+    // v100opt fsmin counters.  queued/used/backpressure/evict/landed are bumped under smu_; started/stale are bumped
+    // by the filler worker (atomic), so they are atomics throughout.  None gate a path except the minimal knobs.
+    std::atomic<uint64_t> min_queued{0};         ///< predicted requests that entered the queue
+    std::atomic<uint64_t> min_started{0};        ///< predicted copies the worker actually launched (H2D begun)
+    std::atomic<uint64_t> min_used{0};           ///< predicted copies later served by take()
+    std::atomic<uint64_t> min_stale{0};          ///< predicted copies dropped before H2D (worker staleness check)
+    std::atomic<uint64_t> min_backpressure{0};   ///< predicted requests refused by the per-card inflight limit
+    std::atomic<uint64_t> min_evict_unused{0};   ///< unused predicted slots reclaimed (window expired or stale)
+    std::atomic<uint64_t> min_landed_unused{0};  ///< a landed predicted copy evicted without ever being served
+    std::atomic<uint64_t> min_late_take{0};      ///< a started predicted copy whose event was not ready when take() ran
+    std::atomic<uint64_t> min_stale_at_predict{0}; ///< fsminstale: predicted request whose target the dispatch had already passed at predict entry
+    std::atomic<uint64_t> min_stale_at_pop{0};     ///< fsminstale: predicted copy measured stale (target passed) when the worker popped it, counted whether or not the drop is on
+    std::atomic<uint64_t> min_lag_layers_sum{0};   ///< fsminstale: sum of (card_at_layer - target), only positive, at predict entry (predicted only)
+    std::atomic<uint64_t> min_lag_layers_max{0};   ///< fsminstale: max of the same lag at predict entry (0 = none positive)
+    std::atomic<uint64_t> min_started_late{0};     ///< fsminstale: predicted copy that began its H2D only after its target layer was already passed (possible only with STRATA_FS_MIN_STALE=0; never an anticipated copy)
     bool verify = false;                     ///< STRATA_FS_VERIFY=1: read every landed slot back and compare (slow, tests)
     uint64_t verify_ok = 0, verify_bad = 0;
     uint64_t dropped = 0;                    ///< slots dropped because an exchange moved their expert's bytes (under smu_)
+    // v100opt fsdiag: non-blocking diagnostics (STRATA_FS_DIAG=1).  They never gate a path: counters only.
+    bool diag = false;                       ///< STRATA_FS_DIAG=1: update the counters below (one relaxed store each)
+    std::atomic<uint64_t> diag_take_wait{0};   ///< verify read-backs that released smu_ (the contention fix)
+    std::atomic<uint64_t> diag_verify_hold{0}; ///< (legacy) verify read-backs that held smu_ (pre-fix path)
     static constexpr int16_t kHeld = -2;     ///< `where`: an exchange is moving this expert's bytes, no copy now (#2134)
     static constexpr int32_t kDropped = -2;  ///< Slot::expert: dropped by `hold`, reusable under the same depth rule
 

@@ -43,6 +43,7 @@ const Case CASES[] = {
     {"gdn qkv Q6_K", 14, 2560, 10240, 256, 210, {208, -1}},
     {"gdn qkv Q4_K", 12, 2560, 10240, 256, 144, {0, 2}},
     {"gdn qkv Q5_K", 13, 2560, 10240, 256, 176, {0, 2}},
+    {"gdn gate Q5_K", 13, 2560, 6144, 256, 176, {0, 2}},
     {"gdn qkv IQ4_XS", 23, 2560, 10240, 256, 136, {0, -1}},
     {"gdn gate Q6_K", 14, 2560, 6144, 256, 210, {208, -1}},
     {"gdn out Q6_K", 14, 6144, 2560, 256, 210, {208, -1}},
@@ -55,6 +56,21 @@ const Case CASES[] = {
     {"shexp down IQ4_NL", 20, 640, 2560, 32, 18, {0, -1}},
     {"router BF16", 30, 2560, 512, 1, 2, {-1, -1}},
     {"head Q5_K", 13, 2560, 248320, 256, 176, {0, 2}},
+    // v100opt half: tensor-parallel halves (columns for qkv/gate/q/head, rows for out/shexp down)
+    {"H gdn qkv Q6_K", 14, 2560, 5120, 256, 210, {208, -1}},
+    {"H gdn qkv Q4_K", 12, 2560, 5120, 256, 144, {0, 2}},
+    {"H gdn qkv Q5_K", 13, 2560, 5120, 256, 176, {0, 2}},
+    {"H gdn qkv IQ4_XS", 23, 2560, 5120, 256, 136, {0, -1}},
+    {"H gdn gate Q6_K", 14, 2560, 3072, 256, 210, {208, -1}},
+    {"H gdn out Q6_K", 14, 3072, 2560, 256, 210, {208, -1}},
+    {"H gdn out IQ4_XS", 23, 3072, 2560, 256, 136, {0, -1}},
+    {"H gdn out Q4_K", 12, 3072, 2560, 256, 144, {0, 2}},
+    {"H qsa q IQ4_XS", 23, 2560, 6144, 256, 136, {0, -1}},
+    {"H qsa q Q6_K", 14, 2560, 6144, 256, 210, {208, -1}},
+    {"H shexp up IQ3_S", 21, 2560, 320, 256, 110, {0, -1}},
+    {"H shexp gate Q4_K", 12, 2560, 320, 256, 144, {0, 2}},
+    {"H shexp down IQ4_NL", 20, 320, 2560, 32, 18, {0, -1}},
+    {"H head Q5_K", 13, 2560, 124160, 256, 176, {0, 2}},
 };
 const int WIDTHS[] = {1, 2, 3, 4, 5, 8};
 
@@ -78,14 +94,19 @@ struct Buf {
     std::vector<void*> w;   // weight copies
     std::size_t wbytes = 0;
     void* xq = nullptr;     // Q8_1 of 8 columns
+    void* xil = nullptr;    // v100opt P9: the interleaved copy of xq for the current ncols (B6_IL=1)
     float* xf = nullptr;    // the float activations (BF16 path)
     float* y = nullptr;     // 8 columns of output
 };
 
+// v100opt P9: B6_IL=1 also times native_mmvq_il (the path the engine takes with the Volta table); set per measurement
+bool g_il = false;
 // one call of the case at `ncols` on weight copy `k` into y
 void call(const Case& c, const Buf& b, int k, int ncols, float* y, cudaStream_t s) {
     if (c.type == 30)
         K::bf16_gemv_fp32_mmvf_multi(b.xf, c.n_in, (const uint16_t*) b.w[(size_t) k], y, c.n_out, c.n_in, c.n_out, ncols, s);
+    else if (g_il)
+        K::native_mmvq_il(c.type, b.w[(size_t) k], b.xq, b.xil, y, c.n_in, c.n_out, ncols, s);
     else
         K::native_mmvq(c.type, b.w[(size_t) k], b.xq, y, c.n_in, c.n_out, ncols, s);
 }
@@ -138,6 +159,7 @@ int main(int argc, char** argv) {
         std::vector<cudaEvent_t> ev((size_t) 2 * reps);
         for (auto& e : ev) cudaEventCreate(&e);
         for (const Case& c : CASES) {
+            if (const char* fo = std::getenv("B6_ONLY")) if (std::strcmp(c.name, fo) != 0) continue;   // v100opt filter
             if (c.type != 30 && !K::native_mmvq_supported(c.type)) {
                 std::printf("%-18s unsupported type %d\n", c.name, c.type);
                 continue;
@@ -177,12 +199,14 @@ int main(int argc, char** argv) {
             if (ok && c.type != 30) {
                 ok = ck(cudaMalloc(&b.xq, K::native_q8_1_bytes(c.n_in, 8)), "malloc xq");
                 if (ok) K::quantize_q8_1_rows(b.xf, 8, c.n_in, b.xq, s);
+                if (ok) ok = ck(cudaMalloc(&b.xil, K::native_q8_1_il_bytes(c.n_in, 4)), "malloc xil");   // v100opt P9
             }
             float *ya = nullptr, *yb = nullptr, *y1 = nullptr;
             ok = ok && ck(cudaMalloc(&ya, ybytes), "ya") && ck(cudaMalloc(&yb, ybytes), "yb") && ck(cudaMalloc(&y1, ybytes), "y1");
             if (!ok) return 1;
             double a1 = 0, b1 = 0;
             for (int T : WIDTHS) {
+                if (const char* fw = std::getenv("B6_COLS")) if (T != std::atoi(fw)) continue;   // v100opt filter
                 std::vector<uint32_t> ha((size_t) T * c.n_out), hb(ha.size()), h1(ha.size());
                 K::native_mmvq_set_b6_rows(0);
                 const double ta = median_ms(c, b, T, reps, s, ev);
@@ -206,9 +230,27 @@ int main(int argc, char** argv) {
                 std::printf("%-18s %4d %9.4f %9.4f %8.4f %8.4f  %s %s %s%s\n", c.name, T, ta, tb,
                             T > 1 ? (ta - a1) / (T - 1) : 0.0, T > 1 ? (tb - b1) / (T - 1) : 0.0, ba ? "ok" : "DIFF",
                             a_1 ? "ok" : "diff", b_1 ? "ok" : "DIFF", nonfinite ? " NONFINITE" : "");
+                // v100opt P9: the interleaved path, 2..4 columns, when the table selects it on this card
+                if (std::getenv("B6_IL") && c.type != 30 && T >= 2 && T <= 4 && K::native_mmvq_il_supported(c.type, T, c.n_out)) {
+                    K::native_q8_1_interleave(b.xq, b.xil, c.n_in, T, s);
+                    g_il = true;
+                    const double ti = median_ms(c, b, T, reps, s, ev);
+                    call(c, b, 0, T, yb, s);
+                    g_il = false;
+                    if (!ck(cudaStreamSynchronize(s), "run il")) return 1;
+                    std::vector<uint32_t> hi(ha.size());
+                    cudaMemcpy(hi.data(), yb, hi.size() * 4, cudaMemcpyDeviceToHost);
+                    const bool i_a = std::memcmp(hi.data(), ha.data(), ha.size() * 4) == 0;
+                    if (!i_a) ++bad;
+                    const double gbs = (double) b.wbytes / (ti * 1e-3) / 1e9;
+                    std::printf("%-18s %4d IL %9.4f ms  %7.1f GB/s  A %7.1f GB/s  B %7.1f GB/s  bitwise IL=A %s\n", c.name, T, ti, gbs,
+                                (double) b.wbytes / (ta * 1e-3) / 1e9, (double) b.wbytes / (tb * 1e-3) / 1e9, i_a ? "ok" : "DIFF");
+                } else if (std::getenv("B6_IL") && c.type != 30 && T >= 2 && T <= 4) {
+                    std::printf("%-18s %4d IL not selected by the table\n", c.name, T);
+                }
             }
             for (void* d : b.w) cudaFree(d);
-            cudaFree(b.xq); cudaFree(b.xf); cudaFree(b.y); cudaFree(ya); cudaFree(yb); cudaFree(y1);
+            cudaFree(b.xq); cudaFree(b.xil); cudaFree(b.xf); cudaFree(b.y); cudaFree(ya); cudaFree(yb); cudaFree(y1);
         }
         for (auto& e : ev) cudaEventDestroy(e);
         cudaStreamDestroy(s);

@@ -42,6 +42,9 @@
 #include <limits>
 #ifndef _WIN32
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <cctype>
 #endif
 #include <memory>
 #include <vector>
@@ -543,9 +546,44 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
         if (e != nullptr && (e[0] == '0' || e[0] == '1')) return e[0] == '1';
         return std::filesystem::exists("/dev/dxg");
     }();
-    auto register_anon = [](uint64_t n) -> uint8_t* {
+    auto active_gpu_numa_node = []() -> int {
+#if defined(__linux__) && defined(SYS_mbind)
+        const char* e = std::getenv("STRATA_KV_HOST_NUMA");
+        if (e != nullptr && e[0] == '0') return -1;
+        int dev = 0;
+        char busid[32] = {};
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetPCIBusId(busid, sizeof busid, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return -1;
+        }
+        for (char& ch : busid) ch = (char) std::tolower((unsigned char) ch);
+        char path[128];
+        std::snprintf(path, sizeof path, "/sys/bus/pci/devices/%s/numa_node", busid);
+        int node = -1;
+        if (std::FILE* f = std::fopen(path, "r")) {
+            if (std::fscanf(f, "%d", &node) != 1) node = -1;
+            std::fclose(f);
+        }
+        return node >= 0 && node < 64 ? node : -1;
+#else
+        return -1;
+#endif
+    };
+    auto register_anon = [&](uint64_t n, int numa_node) -> uint8_t* {
         void* m = mmap(nullptr, (size_t) n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (m == MAP_FAILED) return nullptr;
+#if defined(__linux__) && defined(SYS_mbind)
+        if (n >= (2ull << 20)) (void) madvise(m, (size_t) n, MADV_HUGEPAGE);
+        bool bound = false;
+        if (numa_node >= 0 && numa_node < 64) {
+            constexpr int kMpolPreferred = 1;
+            const unsigned long mask = 1ul << (unsigned) numa_node;
+            bound = syscall(SYS_mbind, m, (unsigned long) n, kMpolPreferred, &mask, 64ul, 0u) == 0;
+        }
+#else
+        (void) numa_node;
+        const bool bound = false;
+#endif
         if (cudaHostRegister(m, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
             (void) cudaGetLastError();
             munmap(m, (size_t) n);
@@ -553,17 +591,21 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
         }
         static bool said = false;
         if (!said) {
-            std::fprintf(stderr, "strata: KV streaming: the host copy is pinned with cudaHostRegister\n");
+            if (bound)
+                std::fprintf(stderr, "strata: KV streaming: the host copy is pinned on GPU NUMA node %d (cudaHostRegister)\n", numa_node);
+            else
+                std::fprintf(stderr, "strata: KV streaming: the host copy is pinned with cudaHostRegister\n");
             said = true;
         }
         return (uint8_t*) m;
     };
-    if (register_first) {
-        if (uint8_t* m = register_anon(bytes)) return m;
+    const int gpu_node = active_gpu_numa_node();
+    if (register_first || gpu_node >= 0) {
+        if (uint8_t* m = register_anon(bytes, gpu_node)) return m;
         return host_alloc(bytes);
     }
     if (uint8_t* h = host_alloc(bytes)) return h;
-    return register_anon(bytes);
+    return register_anon(bytes, -1);
 #endif
 }
 

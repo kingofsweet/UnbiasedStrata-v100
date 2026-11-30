@@ -907,6 +907,138 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
         logits, n_vocab, ids, probs, (TopRow*) scratch);
     check("row_top_prob_split");
 }
+
+namespace {
+constexpr int kMtpTailBlocks = 32, kMtpTailThreads = 256;
+struct MtpTailScratch {
+    unsigned counter;
+    unsigned pad[3];
+    float m[kMtpTailBlocks];
+    int i[kMtpTailBlocks];
+    float s[kMtpTailBlocks];
+};
+static_assert(sizeof(MtpTailScratch) <= sizeof(ArgRow), "MtpTailScratch fits in argmax_rows_scratch_bytes(1)");
+
+__device__ __forceinline__ void online_merge(float& m, int& bi, float& s, float om, int obi, float os) {
+    if (os == 0.0f) return;
+    if (s == 0.0f) { m = om; bi = obi; s = os; return; }
+    if (om > m || (om == m && obi < bi)) {
+        s = s * __expf(m - om) + os;
+        m = om;
+        bi = obi;
+    } else {
+        s += os * __expf(om - m);
+    }
+}
+
+__global__ void __launch_bounds__(kMtpTailThreads)
+mtp_head_select_fused_kernel(const float* __restrict__ logits, int n_vocab, int per_block,
+                             const int32_t* __restrict__ dvocab, const float* __restrict__ R_src, int64_t R_stride,
+                             float* __restrict__ R_dst, int32_t* __restrict__ tok_dst, int32_t* m_out, float* m_prob,
+                             const int32_t* m_force, int j, MtpTailScratch* __restrict__ sc) {
+    const int tid = (int) threadIdx.x, b = (int) blockIdx.x;
+    // 1) All 32 blocks cooperatively copy R_src[0..R_stride) -> R_dst (40 KB = 80 float4/block)
+    if ((R_stride & 3) == 0) {
+        const int64_t n4 = R_stride >> 2;
+        const float4* __restrict__ src4 = reinterpret_cast<const float4*>(R_src);
+        float4* __restrict__ dst4 = reinterpret_cast<float4*>(R_dst);
+        for (int64_t idx = (int64_t) b * kMtpTailThreads + tid; idx < n4; idx += (int64_t) kMtpTailBlocks * kMtpTailThreads)
+            dst4[idx] = src4[idx];
+    } else {
+        for (int64_t idx = (int64_t) b * kMtpTailThreads + tid; idx < R_stride; idx += (int64_t) kMtpTailBlocks * kMtpTailThreads)
+            R_dst[idx] = R_src[idx];
+    }
+    // 2) Single-pass online softmax + argmax over [lo, hi)
+    const int lo = b * per_block, hi = min(n_vocab, lo + per_block);
+    float m = __int_as_float(0xff800000);   // -inf
+    int bi = n_vocab;
+    float s = 0.0f;
+    for (int v = lo + tid; v < hi; v += kMtpTailThreads) {
+        const float x = logits[v];
+        if (x > m) {
+            s = (s == 0.0f ? 0.0f : s * __expf(m - x)) + 1.0f;
+            m = x;
+            bi = v;
+        } else if (x == m) {
+            if (s > 0.0f) {
+                if (v < bi) bi = v;
+                s += 1.0f;
+            }
+        } else if (s > 0.0f && x == x) {
+            s += __expf(x - m);
+        }
+    }
+    // Warp reduction
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float om = __shfl_down_sync(0xffffffffu, m, off);
+        const int obi = __shfl_down_sync(0xffffffffu, bi, off);
+        const float os = __shfl_down_sync(0xffffffffu, s, off);
+        online_merge(m, bi, s, om, obi, os);
+    }
+    __shared__ float sm[8], ss[8];
+    __shared__ int si[8];
+    const int warp = tid >> 5, lane = tid & 31;
+    if (lane == 0) { sm[warp] = m; si[warp] = bi; ss[warp] = s; }
+    __syncthreads();
+    if (warp == 0) {
+        m = lane < 8 ? sm[lane] : __int_as_float(0xff800000);
+        bi = lane < 8 ? si[lane] : n_vocab;
+        s = lane < 8 ? ss[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float om = __shfl_down_sync(0xffffffffu, m, off);
+            const int obi = __shfl_down_sync(0xffffffffu, bi, off);
+            const float os = __shfl_down_sync(0xffffffffu, s, off);
+            online_merge(m, bi, s, om, obi, os);
+        }
+    }
+    __shared__ bool last;
+    if (tid == 0) {
+        sc->m[b] = m;
+        sc->i[b] = bi;
+        sc->s[b] = s;
+        __threadfence();
+        last = atomicAdd(&sc->counter, 1u) == (unsigned) (kMtpTailBlocks - 1);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (warp == 0) {
+        m = ((volatile const float*) sc->m)[lane];
+        bi = ((volatile const int*) sc->i)[lane];
+        s = ((volatile const float*) sc->s)[lane];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float om = __shfl_down_sync(0xffffffffu, m, off);
+            const int obi = __shfl_down_sync(0xffffffffu, bi, off);
+            const float os = __shfl_down_sync(0xffffffffu, s, off);
+            online_merge(m, bi, s, om, obi, os);
+        }
+        if (lane == 0) {
+            const int idx = bi < n_vocab ? bi : 0;
+            const int32_t tok = dvocab != nullptr ? dvocab[idx] : idx;
+            const float prob = s > 0.0f ? (1.0f / s) : 0.0f;
+            if (m_prob != nullptr) ((volatile float*) m_prob)[j] = prob;
+            __threadfence_system();
+            if (m_out != nullptr) ((volatile int32_t*) m_out)[j] = tok;
+            const int32_t f = m_force != nullptr ? ((const volatile int32_t*) m_force)[j] : -1;
+            *tok_dst = f >= 0 ? f : tok;
+            sc->counter = 0;
+        }
+    }
+}
+}  // namespace
+
+void mtp_head_select_fused(const float* logits, int n_vocab, const int32_t* dvocab, const float* R_src,
+                           int64_t R_stride, float* R_dst, int32_t* tok_dst, int32_t* m_out, float* m_prob,
+                           const int32_t* m_force, int j, void* scratch, void* stream) {
+    const int per_block = (n_vocab + kMtpTailBlocks - 1) / kMtpTailBlocks;
+    mtp_head_select_fused_kernel<<<kMtpTailBlocks, kMtpTailThreads, 0, (cudaStream_t) stream>>>(
+        logits, n_vocab, per_block, dvocab, R_src, R_stride, R_dst, tok_dst, m_out, m_prob, m_force, j,
+        (MtpTailScratch*) scratch);
+    check("mtp_head_select_fused");
+}
 #else
 uint64_t argmax_rows_scratch_bytes(int) { return 0; }
 void argmax_rows(const float*, int, int, void*, int32_t*, void*) {
@@ -917,6 +1049,11 @@ uint64_t row_top_prob_scratch_bytes(int) { return 0; }
 void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void*,
                         void* stream) {
     row_top_prob(logits, n_rows, n_vocab, ids, probs, stream);
+}
+void mtp_head_select_fused(const float*, int, const int32_t*, const float*, int64_t, float*, int32_t*, int32_t*,
+                           float*, const int32_t*, int, void*, void*) {
+    std::fprintf(stderr, "mtp_head_select_fused: not built for this backend\n");
+    std::exit(1);
 }
 #endif
 
@@ -1446,6 +1583,106 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     resident_plan_kernel<<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
                                                               blob, plan, capx, skip, ring, plan_err);
     check("resident_plan");
+}
+namespace {
+__global__ void hybrid_plan_doorbell_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
+                                            int n, int k, int64_t n_x, const int32_t* __restrict__ res, int n_expert,
+                                            const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                                            int32_t* __restrict__ pl, long long capx,
+                                            float* m_x, int32_t* m_ids, volatile uint32_t* m_seq,
+                                            uint32_t* skip, uint32_t ring) {
+    __shared__ int32_t s_id[128];
+    __shared__ int32_t s_slot[128];
+    __shared__ int s_first[128];
+    __shared__ int s_size[128];
+    __shared__ int s_any_miss;
+    const int tid = threadIdx.x;
+    if (tid == 0) s_any_miss = 0;
+    __syncthreads();
+    int32_t e = -1, sl = -1;
+    if (tid < n) {
+        e = ids[tid];
+        sl = (e >= 0 && e < n_expert) ? res[e] : -1;
+        s_id[tid] = e;
+        s_slot[tid] = sl;
+        if (sl < 0) s_any_miss = 1;
+        ((volatile int32_t*) m_ids)[tid] = (sl >= 0) ? -(e + 1) : e;
+    }
+    __syncthreads();
+    // Ring host doorbell FIRST (before building local GPU plan) so CPU starts miss experts ~8us sooner!
+    if (s_any_miss) {
+        if ((n_x & 3) == 0 && (((uintptr_t) x | (uintptr_t) m_x) & 15u) == 0) {
+            const float4* x4 = (const float4*) x;
+            float4* mx4 = (float4*) m_x;
+            const int64_t n4 = n_x >> 2;
+            for (int64_t i = tid; i < n4; i += blockDim.x) mx4[i] = x4[i];
+        } else {
+            for (int64_t i = tid; i < n_x; i += blockDim.x) m_x[i] = x[i];
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    if (tid == 0) *m_seq = ring;
+    __threadfence_system();
+    // Build VRAM-hits plan directly in device memory while doorbell packet flies over PCIe
+    int first = tid, rank = 0, size = 0;
+    if (tid < n) {
+        if (sl >= 0) {
+            for (int j = 0; j < n; ++j) {
+                const bool same = (s_slot[j] >= 0) && (s_id[j] == e);
+                if (same && j < first) first = j;
+                if (same && j < tid) ++rank;
+                size += same ? 1 : 0;
+            }
+            s_first[tid] = first;
+            s_size[tid] = size;
+        } else {
+            s_first[tid] = -1;
+            s_size[tid] = 0;
+        }
+    }
+    __syncthreads();
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+    if (tid < n && sl >= 0) {
+        int group = 0, gstart = 0;
+        for (int j = 0; j < first; ++j) {
+            if (s_first[j] == j) { ++group; gstart += s_size[j]; }
+        }
+        if (tid == first) {
+            ptr[group] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[sl] : (size_t) sl * (size_t) blob));
+            start[group] = gstart;
+        }
+        dst[gstart + rank] = tid;
+        tok[gstart + rank] = tid / k;
+    }
+    if (tid == 0) {
+        int groups = 0, n_hits = 0;
+        for (int j = 0; j < n; ++j) {
+            if (s_first[j] == j) { ++groups; n_hits += s_size[j]; }
+        }
+        start[groups] = n_hits;
+        start2[0] = n_hits;
+        counts[0] = groups;
+        counts[1] = n_hits;
+        counts[2] = 0;
+        *skip = s_any_miss ? 0u : ring;
+    }
+}
+}  // namespace
+void hybrid_plan_doorbell(const float* x, const int32_t* ids, int n_entries, int k, int64_t n_x,
+                          const int32_t* res_layer, int n_expert, const uint8_t* cache_base,
+                          const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx,
+                          float* m_x, int32_t* m_ids, uint32_t* m_seq, uint32_t* skip, uint32_t ring, void* stream) {
+    hybrid_plan_doorbell_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
+        x, ids, n_entries, k, n_x, res_layer, n_expert, cache_base, slot_off, blob,
+        plan, capx, m_x, m_ids, (volatile uint32_t*) m_seq, skip, ring);
+    check("hybrid_plan_doorbell");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
     wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip);

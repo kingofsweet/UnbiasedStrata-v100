@@ -233,6 +233,396 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+// C2+C3 (spec-c2c3, opt-in STRATA_ROUTER_FUSE=1, default OFF): ONE kernel for the whole per-window router chain -
+// the top-10 (native_router_top10_multi), the residency plan (resident_plan_kernel) and the doorbell publish
+// (doorbell_publish_res_kernel) - so a layer's window drops two GPU nodes.  One block of dim3(32,8) = 8 warps:
+// warp y runs token y's top-10 with route_multi's arithmetic exactly (this file is compiled with the same
+// --use_fast_math, so expf rounds the same way); the plan phase then runs resident_plan_kernel's grouping and
+// scan over the ids just written (warps 0..3 = its 128 threads, its own barriers replaced by the block's), and
+// the doorbell phase publishes ids, the MoE input rows when any expert is non-resident, and ONLY THEN the fanion:
+// every data store, then __threadfence_system(), then the volatile seq increment.  A waitA / wait_flag_ge reader
+// therefore sees the flag rise strictly after the data it gates on, exactly as in the three-kernel chain.
+// The window is at most kVerifyMaxT = 8 tokens, so the 8 warps cover every token and 1 block covers every plan
+// entry (8 * 10 = 80 <= kResidentPlanMax = 128).  CUDA only: the call site keeps the old chain on HIP.
+__launch_bounds__(256, 1)
+__global__ void router_top10_plan_bell_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                              float* __restrict__ weights, int n_tok, int n_entries,
+                                              const int32_t* __restrict__ res, int n_expert,
+                                              const uint8_t* cache_base, const unsigned long long* slot_off,
+                                              long long blob, int32_t* __restrict__ pl, long long capx,
+                                              uint32_t* skip, uint32_t ring, const float* __restrict__ x,
+                                              int64_t nx, float* x_out, int32_t* __restrict__ ids_out, uint32_t* seq) {
+    constexpr int PLAN_THREADS = 128;   // kResidentPlanMax (verify_kernels.cu)
+    const int lane = threadIdx.x;
+    const int tid = (int) threadIdx.x + (int) threadIdx.y * 32;   // 0..255; warps 0..3 are the plan's 128 threads
+    const int tk = (int) threadIdx.y;                             // the token this warp routes (blockIdx.x == 0)
+    __shared__ int32_t s_ids[PLAN_THREADS];
+    __shared__ int32_t s_excl[PLAN_THREADS];
+    __shared__ int32_t s_wsum[4];
+    __shared__ int s_bad;
+    __shared__ int s_missw[8];
+    if (tid == 0) s_bad = 0;
+    __syncthreads();
+
+    // 1) top-10: exactly route_multi's arithmetic for this token (bitwise: same file, same flags, same shuffles).
+    if (tk < n_tok) {
+        const float* lg = logits + (size_t) tk * 512;
+        int32_t* id = ids + (size_t) tk * 10;
+        float* w = weights + (size_t) tk * 10;
+        float values[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) values[i] = lg[lane + i * 32];
+        __syncwarp();
+        float maximum = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) maximum = max(maximum, values[i]);
+        maximum = warp_max(maximum);
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            values[i] = expf(values[i] - maximum);
+            sum += values[i];
+        }
+        const float reciprocal = 1.0f / warp_sum(sum);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            values[i] *= reciprocal;
+            if (__isnanf(values[i])) values[i] = -FLT_MAX;
+        }
+        float selected = 0.0f, selected_sum = 0.0f;
+        for (int rank = 0; rank < 10; ++rank) {
+            float best = values[0];
+            int expert = lane;
+#pragma unroll
+            for (int i = 1; i < 16; ++i) {
+                if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+            }
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) {
+                const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+                const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+                if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+            }
+            if ((expert & 31) == lane) {
+                values[expert / 32] = -INFINITY;
+                id[rank] = expert;
+                selected_sum += best;   // by WINNING EXPERT lane, as route_multi does
+            }
+            if (rank == lane) selected = best;
+        }
+        selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
+        const float inverse_selected_sum = 1.0f / selected_sum;
+        if (lane < 10) w[lane] = selected * inverse_selected_sum;
+    }
+    __syncthreads();
+
+    // 2) residency plan: resident_plan_kernel's phase 1 (read the ids just written; a non-resident or out-of-range
+    // expert marks the group as bad, which is also the doorbell's "publish the rows" condition).
+    const int plan_lane = tid & 31, plan_warp = tid >> 5;
+    int32_t eid = -1, slot = -1;
+    if (plan_warp < 4) {
+        if (tid < n_entries) {
+            eid = ids[tid];
+            s_ids[tid] = eid;
+            slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
+            if (slot < 0) atomicOr(&s_bad, 1);
+        }
+    }
+    __syncthreads();
+    const bool bad = (s_bad != 0);
+
+    // 3) grouping and the packed scan (groups = distinct experts in order of first occurrence, entries inside a
+    // group in increasing index) - resident_plan_kernel's arithmetic, thread for thread.
+    int first_j = tid, rank_in_group = 0, count_same = 0;
+    int my_pack = 0;
+    bool is_first = false;
+    if (plan_warp < 4) {
+        if (tid < n_entries) {
+            for (int j = 0; j < n_entries; ++j) {
+                if (s_ids[j] == eid) {
+                    if (j < first_j) first_j = j;
+                    if (j < tid) ++rank_in_group;
+                    ++count_same;
+                }
+            }
+        }
+        is_first = (tid < n_entries && first_j == tid && slot >= 0);
+        my_pack = ((is_first ? count_same : 0) << 16) | (is_first ? 1 : 0);
+        int pref = my_pack;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, pref, d);
+            if (plan_lane >= d) pref += up;
+        }
+        s_excl[tid] = pref - my_pack;
+        if (plan_lane == 31) s_wsum[plan_warp] = pref;
+    }
+    __syncthreads();
+
+    if (bad) {   // the group's plan is not usable on the device: the host plan takes over (skip = 0)
+        if (tid == 0 && skip != nullptr) *skip = 0;
+    } else if (plan_warp < 4) {
+        int32_t* counts = pl;
+        int32_t* start = pl + 4;
+        int32_t* dst = start + capx + 1;
+        int32_t* tok = dst + capx;
+        const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+        unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+        int32_t* start2 = pl + ptr_off + 4 * capx;
+        if (is_first) {
+            int tot = s_excl[tid];
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                if (w < plan_warp) tot += s_wsum[w];
+            }
+            const int grp_idx = tot & 0xffff;
+            const int ent_start = tot >> 16;
+            ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            start[grp_idx] = ent_start;
+        }
+        if (tid < n_entries) {
+            const int fj_warp = first_j >> 5;
+            int fj_tot = s_excl[first_j];
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                if (w < fj_warp) fj_tot += s_wsum[w];
+            }
+            const int out_idx = (fj_tot >> 16) + rank_in_group;
+            dst[out_idx] = tid;
+            tok[out_idx] = tid / 10;
+        }
+        if (tid == 0) {
+            const int groups = (s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3]) & 0xffff;
+            start[groups] = n_entries;
+            start2[0] = n_entries;
+            counts[0] = groups;
+            counts[1] = n_entries;
+            counts[2] = 0;
+            if (skip != nullptr) {
+                __threadfence();
+                *skip = ring;
+            }
+        }
+    }
+    __syncthreads();
+
+    // 4) doorbell: the ids rows, the MoE input rows when any routed expert is NOT resident, then - strictly
+    // after every data store and a system fence - the fanion.  Same data set and same order as doorbell_publish_res.
+    int any_miss = 0;
+    if (tid < n_entries) {
+        const int32_t id = ids[tid];
+        ids_out[tid] = id;
+        if (res == nullptr || id < 0 || id >= n_expert || res[id] < 0) any_miss = 1;
+    }
+    int miss_or = any_miss;
+#pragma unroll
+    for (int m = 16; m; m >>= 1) miss_or |= __shfl_xor_sync(0xffffffffu, miss_or, m, 32);
+    if (lane == 0) s_missw[threadIdx.y] = miss_or;
+    __syncthreads();
+    int miss_all = 0;
+    for (int i = 0; i < 8; ++i) miss_all |= s_missw[i];
+    if (miss_all)
+        for (int64_t i = tid; i < nx; i += 256) x_out[i] = x[i];
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+}
+void native_router_top10_plan_bell(const float* logits, int32_t* ids, float* weights, int n_tok,
+                                   const int32_t* res_layer, int n_expert, const uint8_t* cache_base,
+                                   const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx,
+                                   uint32_t* skip, uint32_t ring, const float* x, int64_t nx, float* x_out,
+                                   int32_t* ids_out, uint32_t* seq, void* stream) {
+    if (!stream || n_tok < 1 || n_tok > 8 || !valid(logits, (size_t) n_tok * 512 * 4) ||
+        !valid(ids, (size_t) n_tok * 10 * 4) || !valid(weights, (size_t) n_tok * 10 * 4) || n_expert < 1 || capx < 10)
+        throw std::invalid_argument("router fuse requires a stream, 1..8 aligned [n,512]/[n,10] rows and capx >= 10");
+    router_top10_plan_bell_kernel<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+        logits, ids, weights, n_tok, n_tok * 10, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip,
+        ring, x, nx, x_out, ids_out, seq);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+// v100opt STRATA_GPU_ROUTER_FUSE=1 (paired with STRATA_GPU_PLAN=1): ONE fused kernel for top-10 +
+// early doorbell (signed ids_out + float4 x_out + *seq=ring FIRST!) + O(log N) warp-shuffle hybrid VRAM plan.
+__launch_bounds__(256, 1)
+__global__ void router_top10_hybrid_bell_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                                float* __restrict__ weights, int n_tok, int n_entries,
+                                                const int32_t* __restrict__ res, int n_expert,
+                                                const uint8_t* cache_base, const unsigned long long* slot_off,
+                                                long long blob, int32_t* __restrict__ pl, long long capx,
+                                                uint32_t* skip, uint32_t ring, const float* __restrict__ x,
+                                                int64_t nx, float* x_out, int32_t* __restrict__ ids_out, uint32_t* seq) {
+    constexpr int PLAN_THREADS = 128;
+    const int lane = threadIdx.x;
+    const int tid = (int) threadIdx.x + (int) threadIdx.y * 32;
+    const int tk = (int) threadIdx.y;
+    __shared__ int32_t s_ids[PLAN_THREADS];
+    __shared__ int32_t s_slot[PLAN_THREADS];
+    __shared__ int32_t s_excl[PLAN_THREADS];
+    __shared__ int32_t s_wsum[4];
+    __shared__ int s_any_miss;
+    if (tid == 0) s_any_miss = 0;
+    __syncthreads();
+
+    // 1) top-10: exact route_multi arithmetic (bitwise identical), writing both ids[] and s_ids[].
+    if (tk < n_tok) {
+        const float* lg = logits + (size_t) tk * 512;
+        int32_t* id = ids + (size_t) tk * 10;
+        float* w = weights + (size_t) tk * 10;
+        float values[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) values[i] = lg[lane + i * 32];
+        __syncwarp();
+        float maximum = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) maximum = max(maximum, values[i]);
+        maximum = warp_max(maximum);
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            values[i] = expf(values[i] - maximum);
+            sum += values[i];
+        }
+        const float reciprocal = 1.0f / warp_sum(sum);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            values[i] *= reciprocal;
+            if (__isnanf(values[i])) values[i] = -FLT_MAX;
+        }
+        float selected = 0.0f, selected_sum = 0.0f;
+        for (int rank = 0; rank < 10; ++rank) {
+            float best = values[0];
+            int expert = lane;
+#pragma unroll
+            for (int i = 1; i < 16; ++i) {
+                if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+            }
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) {
+                const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+                const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+                if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+            }
+            if ((expert & 31) == lane) {
+                values[expert / 32] = -INFINITY;
+                id[rank] = expert;
+                s_ids[tk * 10 + rank] = expert;
+                selected_sum += best;
+            }
+            if (rank == lane) selected = best;
+        }
+        selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
+        const float inverse_selected_sum = 1.0f / selected_sum;
+        if (lane < 10) w[lane] = selected * inverse_selected_sum;
+    }
+    __syncthreads();
+
+    // 2) residency lookup + EARLY DOORBELL (before local GPU plan scan so CPU wakes up ASAP!)
+    int32_t eid = -1, slot = -1;
+    if (tid < n_entries) {
+        eid = s_ids[tid];
+        slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
+        s_slot[tid] = slot;
+        if (slot < 0) s_any_miss = 1;
+        ((volatile int32_t*) ids_out)[tid] = (slot >= 0) ? -(eid + 1) : eid;
+    }
+    __syncthreads();
+    const bool any_miss = (s_any_miss != 0);
+    if (any_miss) {
+        if ((nx & 3) == 0 && (((uintptr_t) x | (uintptr_t) x_out) & 15u) == 0) {
+            const float4* x4 = (const float4*) x;
+            float4* xo4 = (float4*) x_out;
+            const int64_t n4 = nx >> 2;
+            for (int64_t i = tid; i < n4; i += 256) xo4[i] = x4[i];
+        } else {
+            for (int64_t i = tid; i < nx; i += 256) x_out[i] = x[i];
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    if (tid == 0) *(volatile uint32_t*) seq = ring;
+    __threadfence_system();
+
+    // 3) O(log N) warp-shuffle packed prefix scan for ALL VRAM hits (even when any_miss == true!)
+    const int plan_lane = tid & 31, plan_warp = tid >> 5;
+    int first_j = tid, rank_in_group = 0, count_same = 0;
+    bool is_first = false;
+    if (plan_warp < 4) {
+        if (tid < n_entries && slot >= 0) {
+            for (int j = 0; j < n_entries; ++j) {
+                if (s_slot[j] >= 0 && s_ids[j] == eid) {
+                    if (j < first_j) first_j = j;
+                    if (j < tid) ++rank_in_group;
+                    ++count_same;
+                }
+            }
+            is_first = (first_j == tid);
+        }
+        const int my_pack = ((is_first ? count_same : 0) << 16) | (is_first ? 1 : 0);
+        int pref = my_pack;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, pref, d);
+            if (plan_lane >= d) pref += up;
+        }
+        s_excl[tid] = pref - my_pack;
+        if (plan_lane == 31) s_wsum[plan_warp] = pref;
+    }
+    __syncthreads();
+    if (plan_warp < 4) {
+        int32_t* counts = pl;
+        int32_t* start = pl + 4;
+        int32_t* dst = start + capx + 1;
+        int32_t* tok = dst + capx;
+        const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+        unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+        int32_t* start2 = pl + ptr_off + 4 * capx;
+        if (is_first) {
+            int tot = s_excl[tid];
+#pragma unroll
+            for (int w = 0; w < 4; ++w)
+                if (w < plan_warp) tot += s_wsum[w];
+            const int grp_idx = tot & 0xffff;
+            const int ent_start = tot >> 16;
+            ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            start[grp_idx] = ent_start;
+        }
+        if (tid < n_entries && slot >= 0) {
+            const int fj_warp = first_j >> 5;
+            int fj_tot = s_excl[first_j];
+#pragma unroll
+            for (int w = 0; w < 4; ++w)
+                if (w < fj_warp) fj_tot += s_wsum[w];
+            const int out_idx = (fj_tot >> 16) + rank_in_group;
+            dst[out_idx] = tid;
+            tok[out_idx] = tid / 10;
+        }
+        if (tid == 0) {
+            const int tot_all = s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3];
+            const int groups = tot_all & 0xffff;
+            const int n_hits = tot_all >> 16;
+            start[groups] = n_hits;
+            start2[0] = n_hits;
+            counts[0] = groups;
+            counts[1] = n_hits;
+            counts[2] = 0;
+            if (skip != nullptr) *skip = any_miss ? 0u : ring;
+        }
+    }
+}
+void native_router_top10_hybrid_bell(const float* logits, int32_t* ids, float* weights, int n_tok,
+                                     const int32_t* res_layer, int n_expert, const uint8_t* cache_base,
+                                     const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx,
+                                     uint32_t* skip, uint32_t ring, const float* x, int64_t nx, float* x_out,
+                                     int32_t* ids_out, uint32_t* seq, void* stream) {
+    if (!stream || n_tok < 1 || n_tok > 8 || !valid(logits, (size_t) n_tok * 512 * 4) ||
+        !valid(ids, (size_t) n_tok * 10 * 4) || !valid(weights, (size_t) n_tok * 10 * 4) || n_expert < 1 || capx < 10)
+        throw std::invalid_argument("hybrid router fuse requires a stream, 1..8 aligned [n,512]/[n,10] rows and capx >= 10");
+    router_top10_hybrid_bell_kernel<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+        logits, ids, weights, n_tok, n_tok * 10, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip,
+        ring, x, nx, x_out, ids_out, seq);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
 bool native_router_topk_supported(int n_expert, int k) { return (n_expert == 512 && k == 10) || (n_expert == 256 && k == 8); }
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream) {
     if (n_expert == 512 && k == 10) {   // Flash-Next: the pinned kernels above, unchanged

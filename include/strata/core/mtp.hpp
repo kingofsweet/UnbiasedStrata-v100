@@ -23,6 +23,7 @@
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/core/drafter_rank.hpp"
 
 #include <cuda_runtime.h>
 
@@ -69,6 +70,20 @@ public:
     /// STRATA_MTP_TOP2=1 (diagnostic): draft j's runner-up token in the last draft() (-1 = unknown)
     static bool top2_env();
     int32_t top2(int j) const { return j >= 0 && j < (int) top2_.size() ? top2_[(size_t) j] : -1; }
+    /// STRATA_DRAFTER_RANK=1 (diagnostic): at a rejected draft, where the verifier's chosen token ranks in the
+    /// drafter's own distribution at that position, read from the draft-logits snapshot top2_dev_ (no recompute).
+    static bool drank_env();
+    /// The draft head's vocabulary size (its subset n_dvocab_, or the whole head when there is no subset).
+    int64_t draft_vocab_n() const { return dhead_ != nullptr ? n_dvocab_ : n_vocab_; }
+    /// The draft head's token ids on the host (subset ids; null for a full head where token == index).
+    const int32_t* draft_vocab_ids() const { return dhead_ != nullptr ? dvocab_host_.data() : nullptr; }
+    /// Copy snapshot row `j` (chain output index) of draft logits (draft_vocab_n() floats) into `dst`.
+    /// False when the snapshot is absent (no diagnostic flag) or the copy failed.
+    bool snap_draft_logits(int j, float* dst) const;
+    /// Rank bucket of `token` in snapshot row `j` against the draft vocabulary: 0 absent, 1 top, 2 runner-up,
+    /// 3 (3-4), 4 (5-8), 5 (9-16), 6 (17-32), 7 (>32); *logit and *prob its logit / softmax probability.
+    /// Returns -1 when the snapshot row is not available (no flag / copy failed) - caller then counts nothing.
+    int draft_classify_row(int j, int32_t token, float* logit, float* prob) const;
     int max_t() const { return max_t_; }
     uint64_t vram_bytes() const { return vram_; }
     /// The draft layer's K/V state (read-only: --serve's STRATA_STATE_HASH check hashes it)
@@ -138,7 +153,13 @@ public:
     /// own pick, and step j (1 <= j <= n_force) takes force[j - 1] as its input token instead of output j - 1.
     /// `n_early`: an event after each of the first `n_early` outputs (chain_outputs_ready).
     bool chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force, int n_out,
-                      int n_early, std::string& err);
+                      int n_early, std::string& err, int n_init = -1);
+    /// Launch additional steps up to `target_n` (<= chain_n_) for a partially-launched chain (STRATA_MTP_LAZY_CHAIN).
+    bool chain_launch_more(int target_n, std::string& err);
+    /// Seal a partially-launched chain at `chain_launched_` outputs (no further steps will be launched).
+    bool chain_seal(std::string& err);
+    int chain_launched() const { return chain_launched_; }
+    bool chain_sealed() const { return chain_sealed_; }
     /// 1: every output is in chain_tok()/chain_prob(); 0: still running; -1: an error.
     int chain_poll(std::string& err);
     /// How many of the chain's first outputs (up to `n_early`; all of them once the chain is done) have landed in
@@ -218,8 +239,10 @@ private:
     bool make_q4_dense(const std::vector<uint8_t>& blob, std::string& err);
     bool make_q4_head(std::string& err);
     void record_top2(int j);
+    bool ensure_top2_dev(std::string& err);   // STRATA_MTP_TOP2: allocate the per-output snapshot before a capture
     std::vector<int32_t> top2_, dvocab_host_;
     std::vector<float> lg_host_;
+    float* top2_dev_ = nullptr;   // STRATA_MTP_TOP2: row 0 of the live draft logits, one row per chain output index
     // --pipeline-windows 2 (chain_launch)
     bool stage_source_R(int T, std::string& err);   ///< set_source_R's rows into the bound buffer
     bool force_on_ = false, chain_live_ = false;
@@ -228,6 +251,8 @@ private:
     cudaEvent_t ev_chain_ = nullptr;
     cudaEvent_t ev_step_[8] = {};                       ///< after each of the first n_early outputs
     int steps_seen_ = 0, chain_n_ = 0, chain_early_ = 0;
+    int chain_launched_ = 0;
+    bool chain_sealed_ = true;
     int32_t chain_tok_[8] = {};
     float chain_prob_[8] = {};
     int64_t n_vocab_ = 0;
@@ -246,6 +271,12 @@ private:
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
+    uint8_t* hc_q8_ = nullptr;
+    const uint8_t *hc_q8_attn_d_ = nullptr, *hc_q8_attn_u_ = nullptr;
+    const uint8_t *hc_q8_mlp_d_ = nullptr, *hc_q8_mlp_u_ = nullptr;
+    const uint8_t *hc_q8_mix_d_ = nullptr, *hc_q8_mix_u_ = nullptr;
+    bool fuse_tail_rec_ = false;
+    int fuse_tail_j_ = 0;
     // Slot drafters borrow immutable weights and head; each still owns its state and scratch.
     bool owns_weights_ = true;
     bool owns_draft_head_ = true;

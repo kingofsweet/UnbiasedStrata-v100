@@ -1634,6 +1634,128 @@ __global__ void b6_mmvq_rows_kernel(const typename F::Block* __restrict__ w, con
     }
 }
 
+// v100opt head10 (lab, STRATA_B6_HEAD10=1): rows of exactly 10 blocks (the Q5_K head, n_in 2560) in ONE pass
+// with WARPS + 1 warps. Warps 0..3 take blocks 0..7 exactly as the first pass of b6_mmvq_rows_kernel; warp 4
+// takes blocks 8..9 (the second pass of warp 0, same kqs) and hands its raw dot to warp 0, which adds it in the
+// same order (0 + dot(b0|b1) + dot(b8|b9)), then the unchanged cross-warp sum and warp_sum: bit-identical.
+inline bool b6_head10_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_B6_HEAD10"); return e && e[0] == '1'; }();
+    return on;
+}
+template<typename F, int NCOLS, int ROWS>
+__launch_bounds__((WARPS + 1) * WARP, 1)
+__global__ void b6_head10_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                 float* __restrict__ y, int n_in, int n_out) {
+    using XB = B6X<F>;
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = ROWS * int(blockIdx.x);
+    const int blocks_per_row = n_in / F::DIV;
+    const int x_stride = n_in / Q8K;
+    const int kqs = F::kqs(tid);   // (WARPS*WARP + L) % T == L % T: warp 4 lane L == warp 0 lane L
+    const bool tail = int(threadIdx.y) == WARPS;
+    const int kbx = tail ? F::BPI + int(threadIdx.x) / F::T : tid / F::T;
+    const int kby = kbx * F::KBY;
+    typename XB::X xv[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) xv[j] = XB::xload(x + std::size_t(j) * x_stride + kby, kqs);
+    __shared__ float partial[WARPS][NCOLS][ROWS][WARP];   // [0..WARPS-2]: warps 1..3, [WARPS-1]: warp 4 raw dots
+    float tmp[NCOLS][ROWS] = {};
+    if (tail) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
+                const typename XB::W wv = XB::wload(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) partial[WARPS - 1][j][i][threadIdx.x] = XB::dot(wv, xv[j]);
+            } else {
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) partial[WARPS - 1][j][i][threadIdx.x] = 0.0f;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
+                const typename XB::W wv = XB::wload(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) tmp[j][i] += XB::dot(wv, xv[j]);
+            }
+        }
+        if (threadIdx.y > 0) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            tmp[j][i] += partial[WARPS - 1][j][i][threadIdx.x];
+#pragma unroll
+            for (int l = 0; l < WARPS - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
+            tmp[j][i] = warp_sum(tmp[j][i]);
+            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+        }
+    }
+}
+
+// v100opt iq4w3 (lab, STRATA_B6_IQ4W3=1): IQ4_XS rows of 10 blocks (n_in 2560) fit one pass in 80 threads; the
+// 4th warp of b6_mmvq_rows_kernel only adds 0. NW warps read exactly the same blocks (same tid -> kbx, kqs) and
+// keep the same cross-warp order minus the empty warp: bit-identical (checked by memcmp in b6_mmvq_bench).
+inline bool b6_iq4w3_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_B6_IQ4W3"); return e && e[0] == '1'; }();
+    return on;
+}
+template<typename F, int NCOLS, int ROWS, int NW>
+__launch_bounds__(NW * WARP, 1)
+__global__ void b6_nw_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                             float* __restrict__ y, int n_in, int n_out) {
+    using XB = B6X<F>;
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = ROWS * int(blockIdx.x);
+    const int blocks_per_row = n_in / F::DIV;
+    const int x_stride = n_in / Q8K;
+    const int kqs = F::kqs(tid);
+    float tmp[NCOLS][ROWS] = {};
+    for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+        const int kby = kbx * F::KBY;
+        typename XB::X xv[NCOLS];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) xv[j] = XB::xload(x + std::size_t(j) * x_stride + kby, kqs);
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
+                const typename XB::W wv = XB::wload(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) tmp[j][i] += XB::dot(wv, xv[j]);
+            }
+        }
+    }
+    __shared__ float partial[NW - 1][NCOLS][ROWS][WARP];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+            for (int l = 0; l < NW - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
+            tmp[j][i] = warp_sum(tmp[j][i]);
+            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+        }
+    }
+}
+
 // the B6 launch for a format that has a B6X: true when it ran.  g_b6_rows: 1 = 2 rows per block (the fastest on both
 // cards in b6_mmvq_bench), else 2 / 4 / 8 rows.
 template<typename F, int NCOLS>
@@ -1644,6 +1766,18 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
         if (g_b6_rows <= 0 || !g_multi_exact || s26_tsum_on() || n_in / F::DIV < 1) return false;
         const int rows = g_b6_rows == 1 ? 2 : g_b6_rows;
         const dim3 threads(WARP, WARPS);
+        if constexpr (std::is_same<F, Q5KTraits>::value && NCOLS >= 2 && NCOLS <= 4) {   // v100opt head10 (lab)
+            if (b6_head10_on() && rows == 2 && n_in / F::DIV == 10) {
+                b6_head10_kernel<F, NCOLS, 2><<<unsigned((n_out + 1) / 2), dim3(WARP, WARPS + 1), 0, s>>>(w, x, y, n_in, n_out);
+                return true;
+            }
+        }
+        if constexpr (std::is_same<F, IQ4XSTraits>::value && NCOLS >= 2 && NCOLS <= 4) {   // v100opt iq4w3 (lab)
+            if (b6_iq4w3_on() && rows == 2 && n_in / F::DIV == 10) {
+                b6_nw_kernel<F, NCOLS, 2, 3><<<unsigned((n_out + 1) / 2), dim3(WARP, 3), 0, s>>>(w, x, y, n_in, n_out);
+                return true;
+            }
+        }
         if (rows == 2)
             b6_mmvq_rows_kernel<F, NCOLS, 2><<<unsigned((n_out + 1) / 2), threads, 0, s>>>(w, x, y, n_in, n_out);
         else if (rows == 8)

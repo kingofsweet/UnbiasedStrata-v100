@@ -108,6 +108,14 @@ void copy_rows_strided(float* dst, const float* src, int64_t rows, int64_t w, in
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr);
+/// v100opt STRATA_GPU_PLAN=1: hybrid on-device VRAM-hit plan + doorbell in ONE kernel.
+/// Builds the VRAM-hits plan directly in device `plan` for every resident entry (even when some entries miss!),
+/// writes signed ids to mapped `m_ids` (`-(e+1)` for VRAM hit, `e` for CPU miss), copies `x -> m_x` ONLY when
+/// at least one entry misses, sets `*skip = any_miss ? 0 : ring`, fences, and stores `*m_seq = ring`.
+void hybrid_plan_doorbell(const float* x, const int32_t* ids, int n_entries, int k, int64_t n_x,
+                          const int32_t* res_layer, int n_expert, const uint8_t* cache_base,
+                          const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx,
+                          float* m_x, int32_t* m_ids, uint32_t* m_seq, uint32_t* skip, uint32_t ring, void* stream);
 /// wait_flag_ge that also returns when *skip == value (device memory).
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);
 /// copy_i32_from_mapped unless *skip == value.
@@ -170,6 +178,12 @@ void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t*
 uint64_t row_top_prob_scratch_bytes(int n_rows);
 void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* scratch,
                         void* stream);
+/// Fused MTP step tail (CUDA): replaces argmax + row_top_prob + map_ids + mtp_select + force_token in ONE
+/// 32-block single-pass online-softmax launch (also copies R_src[0..R_stride) -> R_dst in parallel).
+/// `scratch`: at least argmax_rows_scratch_bytes(1), zero before the first launch.
+void mtp_head_select_fused(const float* logits, int n_vocab, const int32_t* dvocab, const float* R_src,
+                           int64_t R_stride, float* R_dst, int32_t* tok_dst, int32_t* m_out, float* m_prob,
+                           const int32_t* m_force, int j, void* scratch, void* stream);
 /// #879 guard: flags[t * kNonfiniteBlocks + b] = 1 when slice b of row t (n floats a row) holds a NaN or an infinity,
 /// else 0, for n_rows rows.  Every word is written on every launch (nothing to clear between windows), so `flags` can
 /// be mapped host memory read after the window's own sync.  Graph-capturable; CUDA and HIP.

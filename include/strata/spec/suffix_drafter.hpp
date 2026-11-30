@@ -18,7 +18,12 @@ namespace strata::spec {
 
 class SuffixDrafter {
 public:
-    static constexpr int WAYS = 4;
+    // WAYS: the candidates kept per trigram. The production default is 4 and stays byte-identical; a test build
+    // may override it with -DSUFFIX_DRAFTER_WAYS=N (4/8/16) to replay the same corpus with wider lookup.
+#ifndef SUFFIX_DRAFTER_WAYS
+#define SUFFIX_DRAFTER_WAYS 4
+#endif
+    static constexpr int WAYS = SUFFIX_DRAFTER_WAYS;
 
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
 

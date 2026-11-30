@@ -26,6 +26,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/core/la_ingraph.hpp"   // v100opt laingraph: the in-graph l+1/l+2 predictor (opt-in, default OFF)
 #include "strata/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
@@ -173,6 +174,15 @@ public:
     void set_stage(int64_t layer_begin, int64_t layer_end, const float* handoff_in, float* handoff_out) {
         lb_ = layer_begin; le_ = layer_end; hand_in_ = handoff_in; hand_out_ = handoff_out;
     }
+    /// v100opt laingraph (spec-la-ingraph, STRATA_LA_INGRAPH=1, default OFF): this window's in-graph
+    /// predictor - its mapped ids/stamps table, its monotone window epoch, and its counters.  The driver
+    /// hands the same object to ExpertDispatch (`d.la`) so the CPU dispatch can classify l+1/l+2 without a
+    /// wait; the window graph fills the stamps.  With the variable unset the object is inert and the engine
+    /// is byte-identical.
+    LaIngraph& la() { return la_; }
+    /// The prediction recorded for `layer`'s target l+1 / l+2 by the window currently on the GPU, if any:
+    /// (epoch << 2) | state, 0 = nothing recorded.  A read of the mapped stamps, never a synchronization.
+    uint32_t la_slot_state(int64_t layer, int target) const;
     /// The rows the hand-off buffers of `set_stage` hold (0: kVerifyMaxT, the default).  More than --batch's 8 slots on a
     /// layer split: the pipelined slot groups write their rows at hbase = group * rows-per-group, one row per slot.
     void set_handoff_rows(int rows) { handoff_rows_ = rows; }
@@ -189,6 +199,10 @@ public:
     }
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
     /// and `final_R` are the last stage's.
+    /// v100opt TP: rank 0 / 1 of a 2-card tensor-parallel window (-1 = off): each sublayer's partial bo_ is summed
+    /// with the other card's through strata::kernels::tp_ring_sum (tp_ring_init with >= 192 calls)
+    void set_tp(int rank) { tp_rank_ = rank; }
+    int tp_rank() const { return tp_rank_; }
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
@@ -298,6 +312,13 @@ public:
     bool prestage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2], std::string& err);
     /// 1: every layer served; 0: the GPU has not reached the next layer yet; -1: an error (`err`).
     int service(PoolMultiFn pool, void* user, std::string& err);
+    /// v100opt plan-first (STRATA_PLAN_FIRST=1): publish GPU plans for ready layers (completing zero-miss layers
+    /// immediately) and stop as soon as a layer needs CPU experts, which `service_cpu_one` executes.
+    int service_plan(PoolMultiFn plan_pool, void* user, const bool* last_any_cpu, std::string& err);
+    int service_cpu_one(PoolMultiFn cpu_pool, void* user, std::string& err);
+    bool has_cpu_pending() const { return fl_active_ && fl_plan_pending_; }
+    bool gpu_plan_on() const { return gpu_plan_; }
+    int32_t* saved_kind_buf() { return fl_saved_kind_; }
     bool in_flight() const { return fl_active_; }
     /// The window's graph (and its profile copy) completed; false while it runs.  An error sets `err`.
     bool done(std::string& err);
@@ -425,6 +446,9 @@ private:
     cudaEvent_t ev_done_ = nullptr, ev_commit_ = nullptr;
     unsigned long long* prof_pin_ = nullptr;   ///< pinned host copy of the stamps (pipelined windows)
     bool fl_active_ = false, fl_prof_ = false, fl_ple_ = false, commit_live_ = false, pl_prestaged_ = false;
+    bool fl_plan_pending_ = false;
+    int32_t fl_saved_kind_[80] = {};
+    std::chrono::steady_clock::time_point fl_plan_b_{};
     int fl_T_ = 0;
     int64_t fl_k_ = 0, fl_total_ = 0;
     double fl_since_ms_ = 0, fl_flush_ms_ = 0, fl_launch_ms_ = 0;
@@ -463,6 +487,11 @@ private:
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (all-resident graph)
     const int32_t* h_res_ = nullptr;      ///< the host residency table (VerifyHits::h_res)
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
+    bool gpu_plan_ = false;               ///< v100opt STRATA_GPU_PLAN=1: hybrid on-device VRAM plan + zero-miss skip
+    size_t ids_off(int64_t l, int tb) const {
+        return gpu_plan_ ? ((size_t) l * (size_t) max_t_ + (size_t) tb) * (size_t) ss_->k
+                         : (size_t) tb * (size_t) ss_->k;
+    }
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
@@ -493,6 +522,12 @@ private:
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
+    // v100opt tpseed: eager gather+broadcast+dump of the window's true entry state (STRATA_TPDUMP_VERIFY=1).
+    void tpseed_eager(int T, const int32_t* tokens_host, const ModelGeometry& g, const WeightTable& wt,
+                      std::string& err) const;
+    // v100opt tpreplay (STRATA_TPDUMP_REPLAY=1): read diag_ back once, after the window's post-replay sync, and emit
+    // one FP line per snapshot (same tagged format as tpdump_fp). Limited to the priming (pos0==0) and first real window.
+    void tpreplay_emit(int T, int64_t pos0);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;
@@ -509,6 +544,18 @@ private:
 
     const WeightTable* wt_ = nullptr;
     const ModelGeometry* g_ = nullptr;
+    int tp_rank_ = -1;                   ///< v100opt TP: set_tp
+    // v100opt tpreplay (STRATA_TPDUMP_REPLAY=1): capture-safe POST-REPLAY diagnostic arena.
+    // v100opt tpquality: a head_logits record also carries its card's vocabulary offset (0 elsewhere), so the binary
+    // logits sidecar (STRATA_TPDUMP_LOGITS_BIN) can state where each half row belongs in the full vocabulary.
+    struct DiagRec { const char* tag; int64_t layer; int grp; int tokbase; int64_t stride; size_t off; int32_t voff; };
+    float* diag_ = nullptr;
+    size_t diag_cap_ = 0;
+    size_t diag_used_ = 0;
+    std::vector<DiagRec> diag_recs_;
+    bool diag_replay_on_ = false;
+    bool diag_emit_done_ = false;
+    int64_t diag_forced_emitted_ = 0;   // v100opt tpquality: windows emitted under STRATA_TPDUMP_FORCED_MAX (0 = gate off)
     SessionState* ss_ = nullptr;
     VerifyHits hits_;
     const NativeHead* head_ = nullptr;
@@ -558,6 +605,33 @@ private:
     uint32_t* h_flag_ = nullptr; uint32_t* m_flag_ = nullptr;
     uint32_t* h_flagA_ = nullptr; uint32_t* m_flagA_ = nullptr;  // the GPU plan is in place
     uint32_t* h_flagB_ = nullptr; uint32_t* m_flagB_ = nullptr;  // the PCIe share's DMA copies have landed
+    LaIngraph la_;   // v100opt laingraph: the opt-in in-graph predictor's table, epoch and counters
+    // v100opt laovl (LA-INGRAPH-OVERLAP): the prediction branch's captured side stream, its init-only fork/join
+    // events, and the per-(layer, group) input snapshot slot (le_*2 rows x n_embd, ON path only).  Created in
+    // init only when la_.on(); null and unused with the milestone OFF.  la_forked_ is a per-capture flag: the
+    // window joins la_cs_ exactly when it forked it (a forked captured branch must rejoin before EndCapture).
+    cudaStream_t la_cs_ = nullptr;
+    cudaEvent_t la_fork_ = nullptr, la_join_ = nullptr;
+    float* la_slot_ = nullptr;
+    bool la_forked_ = false;
+    float* la_slot_for(int64_t l, int grp) const {   // this (layer, group)'s snapshot slot: rows*stride*n_embd
+        return la_slot_ + ((size_t) (l - lb_) * 2u + (size_t) grp) * (size_t) kLaMaxRows * (size_t) la_.n_embd();
+    }
+    /// v100opt laingraph: inside the window's capture, after l's MoE input is ready and before the doorbell,
+    /// run l+1's and l+2's routers over `mixed_` (the validated la_gemv_kernel + la_topk_d_kernel, the
+    /// predict_topk launch configs) and publish ids + the window's epoch into the mapped table.  A target
+    /// outside this stage's range, a non-BF16 router, a foreign shape or a CUDA failure is a counted
+    /// invalid on this layer, never a fallback and never an error of the window.
+    ///
+    /// v100opt laovl (LA-INGRAPH-OVERLAP): `slot_dev` is this (layer, group)'s dedicated snapshot slot of
+    /// `mixed_`'s rows (init-only, ON path).  The caller forks the prediction branch `la_cs_` from `cs`,
+    /// snapshots `mixed_ + tb*n_embd` into `slot_dev` with a memcpy on `cs` (so the branch reads its own
+    /// slot, never the buffer a later layer rewrites), and runs the three prediction kernels on `la_cs_`
+    /// beside the main chain.  `cs` is NOT made to wait; `la_cs_` rejoins `cs` once at the window's end
+    /// (see la_fork_/la_join_/la_forked_).  With the milestone OFF these members are null and the path is
+    /// byte-identical.
+    bool la_predict_layer(int64_t l, int tb, int n, cudaStream_t cs, float* slot_dev);
+
     // set_pcie_balance: per step (layer x group, stride 2 groups) the GPU's clock as the plan arrives, as the PCIe
     // part starts and as it waits for the CPU rows (4 words a step); the pool's ms, its experts, the PCIe ones, and
     // whether the step had a plan

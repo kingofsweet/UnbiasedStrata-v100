@@ -266,12 +266,16 @@ int mmvf_block_size(int64_t n_in) {
 
 }  // namespace
 
+// C1 (spec-c1, opt-in, default OFF): lets the shared-expert gate row ride the router GEMV at a single-token window.
+// Without STRATA_SHARED_FUSE_N1 the guard below stays `n_tok < 2` exactly as today.
+static inline bool c1_shared_fuse_n1() { static const bool on = [] { const char* v = std::getenv("STRATA_SHARED_FUSE_N1"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
+
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream) {
     static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
     // exactly the conditions under which both calls would take the rows / multi kernels at the same block size
-    if (!rows || n_out < 64 || n_tok < 2 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || x == nullptr ||
+    if (!rows || n_out < 64 || n_tok < (c1_shared_fuse_n1() ? 1 : 2) || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || w_aux == nullptr || y_aux == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         return false;
     const cudaStream_t st = (cudaStream_t) stream;

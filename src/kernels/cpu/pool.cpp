@@ -496,9 +496,67 @@ void ExpertPool::diag(std::FILE* f) const {
     std::fprintf(f, " for %lld ms\n", (long long) (now_ms() - hstate_ms_.load()));
 }
 
-ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity affinity, int tasks)
+// v100opt tpcpusplit2: the logical CPUs of a NUMA node, read from sysfs (`/sys/.../nodeN/cpulist`, a list like
+// "0-17,36-53").  Empty when the node does not exist, so the caller can leave the core layout unchanged rather
+// than build an empty pool.  Uses only C stdio (no numa library), like the rest of the pool.
+static std::vector<int> numa_node_cpus(int node) {
+    std::vector<int> cpus;
+    char path[128];
+    std::snprintf(path, sizeof path, "/sys/devices/system/node/node%d/cpulist", node);
+    FILE* f = std::fopen(path, "r");
+    if (f == nullptr) return cpus;
+    char line[4096];
+    if (std::fgets(line, sizeof line, f)) {
+        const char* s = line;
+        while (*s != '\0') {
+            while (*s == ',' || *s == ' ') ++s;
+            if (*s == '\0') break;
+            char* end = nullptr;
+            const long a = std::strtol(s, &end, 10);
+            if (end == s) break;
+            long b = a;
+            if (*end == '-') { s = end + 1; b = std::strtol(s, &end, 10); }
+            for (long c = a; c <= b; ++c) cpus.push_back((int) c);
+            s = end;
+        }
+    }
+    std::fclose(f);
+    return cpus;
+}
+
+ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity affinity, int tasks, int numa_node)
     : tasks_(tasks), host_works_(host_works), affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
     if (tasks < 0 || tasks > kMaxTasks) throw std::invalid_argument("expert pool tasks must be in 0..4096");
+    // v100opt tpcpusplit2 (default OFF: numa_node < 0 leaves the core list untouched, byte-identical to the
+    // pre-tpcpusplit2 pool): keep only the CPUs of NUMA node `numa_node`, so every worker of this pool is pinned
+    // to one socket.  Done BEFORE the worker count is derived, so both the count and the pinning follow the node.
+    // A node sysfs does not report (numa_node_cpus empty) leaves the layout unchanged rather than empty the pool.
+    if (numa_node >= 0) {
+        const std::vector<int> node_cpus = numa_node_cpus(numa_node);
+        if (!node_cpus.empty()) {
+            std::vector<int> kept;
+            for (int c : topo_.worker_cores)
+                if (std::find(node_cpus.begin(), node_cpus.end(), c) != node_cpus.end()) kept.push_back(c);
+            if (!kept.empty()) topo_.worker_cores.swap(kept);
+            else {
+                // v100opt pnfix (instrumentation only; only the armed split passes numa_node >= 0, so the
+                // default OFF pool is untouched): the filter can match NOTHING when the process is confined to
+                // the OTHER socket.  A container started with --cpuset-cpus=<node 1's CPUs> has no core of
+                // node 0 in its affinity mask, so `detect_cpu_topology` never offered one, and the pool keeps
+                // the process's core list - which is exactly the other node's pool's list.  Two pools that
+                // report "node 0" and "node 1" then share every core.  Name it rather than hide it: the silent
+                // fallback is what let a double-pinned single-socket run read as a working NUMA arm.
+                char shown[256];
+                shown[0] = '\0';
+                size_t off = 0;
+                for (size_t i = 0; i < topo_.worker_cores.size() && off + 8 < sizeof shown; ++i)
+                    off += (size_t) std::snprintf(shown + off, sizeof shown - off, "%s%d",
+                                                  i > 0 ? "," : "", topo_.worker_cores[i]);
+                std::fprintf(stderr, "strata cpu pool: NUMA node %d filter matched NONE of the %zu worker cores usable by this process's affinity mask (pool stays on %s) - a second node-pinned pool would share every core\n",
+                             numa_node, topo_.worker_cores.size(), shown);
+            }
+        }
+    }
     if (const char* e = std::getenv("STRATA_POOL_SPIN_US"))   // a test knob; see kSpinBeforeSleep
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
     if (n_workers > 0) {
@@ -705,6 +763,21 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             const int e = (int) i / parts_b_, part = (int) i % parts_b_;
             const int r0 = H * part / parts_b_, r1 = H * (part + 1) / parts_b_;
             s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
+        } else if (mode_ == 7) {
+            // Parallel intermediate H -> q8 quantization between Phase 5 (gate/up) and Phase 6 (down):
+            // each task `i` quantizes one (expert, token) vector independently (bitwise identical to serial).
+            int idx = (int) i;
+            for (int e = 0; e < (int) mrows_; ++e) {
+                const int nt = mjobs_[e].nt;
+                if (idx < nt) {
+                    if (q2_native_kernels(nfmt_->d_type))
+                        act_quant_any(split_multi_[(size_t) e].ff[idx], FF, split_multi_[(size_t) e].a2[idx]);
+                    else
+                        native_quant_h(*nfmt_, split_multi_[(size_t) e].ff[idx], split_multi_[(size_t) e].hq[idx]);
+                    break;
+                }
+                idx -= nt;
+            }
         } else if (mode_ >= 5) {
             // plan v0.3 P6: native layers, 5 = gate/up rows, 6 = down rows (the layer's own n_ff / n_embd: Flash-Next's
             // FF / H, or another family's smaller expert)
@@ -851,10 +924,17 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_);
         const auto b = std::chrono::steady_clock::now();
-        for (int e = 0; e < nb; ++e)
-            for (int t = 0; t < mjobs_[e].nt; ++t)
-                if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
-                else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
+        int total_q = 0;
+        for (int e = 0; e < nb; ++e) total_q += mjobs_[e].nt;
+        if (total_q >= 8 && n_ > 1) {
+            mrows_ = nb;
+            run_phase(7, total_q);
+        } else {
+            for (int e = 0; e < nb; ++e)
+                for (int t = 0; t < mjobs_[e].nt; ++t)
+                    if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
+                    else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
+        }
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
         mtasks_ = phase_tasks(mrows_);
