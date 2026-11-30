@@ -1,3 +1,18 @@
+# EXPERIMENTAL FORK — UnbiasedStrata Dual-V100 (`sm_70`)
+
+> [!WARNING]
+> **EXPERIMENTAL WORK IN PROGRESS — USE AT YOUR OWN RISK.**
+>
+> This repository is an **experimental fork** of [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata)
+> heavily tuned for **Qwen3.8-Flash-Next (IQ3_XXS)** on a specific **2× Tesla V100-PCIE-16GB (`sm_70`) + dual-socket
+> Xeon (NUMA) + 125 GiB RAM** homelab setup.
+>
+> - Many optimizations are opt-in via `STRATA_*` environment variables and tailored to `sm_70` / 2×16 GiB VRAM / PCIe Gen3 / NUMA CPU-split.
+> - See **[docs/V100_FLASH_NEXT_DEV.md](docs/V100_FLASH_NEXT_DEV.md)** for the full `qwen3.8-flash-next-strata-dev` configuration, active flags, and baseline measurements (~140–143 tok/s @ 2K, ~114–116 tok/s @ 85K, 58/58 quality gate).
+> - Branches and commits may change rapidly as experiments progress.
+
+---
+
 ## Credits and license
 
 The engines are PolyStrata's, by VecSzn and contributors, built on [Strata](https://github.com/Niko1221/Strata) by
