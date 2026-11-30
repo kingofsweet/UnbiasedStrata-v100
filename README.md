@@ -6,7 +6,7 @@
 > This repository is an **experimental fork** of [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata)
 > heavily tuned for **Qwen3.8-Flash-Next (IQ3_XXS)** on a specific homelab setup:
 > - **GPUs**: **2× Tesla V100-PCIE-16GB (`sm_70`, PCIe Gen3)** — **both attached to NUMA node 1**
-> - **CPUs**: **2× Intel Xeon E5-2697 v4 @ 2.30 GHz** (36 cores / 72 threads)
+> - **CPUs**: **2× Intel Xeon E5-2697 v4 @ 2.30 GHz** (18 cores / 36 threads each)
 > - **RAM**: **128 GiB**
 >
 > - Many optimizations are opt-in via `STRATA_*` environment variables and tailored to `sm_70` / 2×16 GiB VRAM / PCIe Gen3 / dual-socket NUMA CPU-split.
@@ -15,7 +15,7 @@
 
 ### Active `qwen3.8-flash-next-strata-dev` Flags & Optimizations
 
-Baseline on **2× V100-PCIE-16GB (`sm_70`, both on NUMA node 1) + 2× Intel Xeon E5-2697 v4 (36C/72T) + 128 GiB RAM**, Qwen3.8-Flash-Next `IQ3_XXS`: **~140–143 tok/s @ 2K**, **~114–116 tok/s @ 85K**, **58/58 quality gate** (`arith 40/40`, `qcm 12/12`, `needle74k 6/6`).
+Baseline on **2× V100-PCIE-16GB (`sm_70`, both on NUMA node 1) + 2× Intel Xeon E5-2697 v4 (18C/36T each) + 128 GiB RAM**, Qwen3.8-Flash-Next `IQ3_XXS`: **~140–143 tok/s @ 2K**, **~114–116 tok/s @ 85K**, **58/58 quality gate** (`arith 40/40`, `qcm 12/12`, `needle74k 6/6`).
 
 | Flag / Option | Role | Bit-exact? | Impact / Notes | Scope |
 |---|---|---:|---|---|
