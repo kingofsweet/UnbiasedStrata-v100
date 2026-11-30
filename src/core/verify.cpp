@@ -1070,7 +1070,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
         xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, (int) T));
         sh_xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, (int) T));
-        xil_ = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes(max_in, 4));
+        xil_ = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes(max_in, std::max<int>(4, (int) T)));
         qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
         gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
         z_ = b.take<float>(T * ZV); y_ = b.take<float>(T * ZV); y_dummy_ = b.take<float>(T * ZV);
@@ -1859,8 +1859,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         auto quant_in = [&](const float* x, int n_in) {
 #if !defined(STRATA_USE_HIP)
             static const int qil_env = [] { const char* v = std::getenv("STRATA_QIL"); return v != nullptr ? std::atoi(v) : -1; }();
+            static const int qil_max = [] { const char* v = std::getenv("STRATA_IL_T5"); return (v != nullptr && std::atoi(v) != 0) ? 5 : 4; }();
             const bool qil = qil_env >= 0 ? qil_env != 0 : device_is_sm75();
-            if (qil && n >= 2 && n <= 4 && g_mmvq_il()) {
+            if (qil && n >= 2 && n <= qil_max && g_mmvq_il()) {
                 strata::kernels::native_quantize_q8_1_il(x, xq_, xil_, n_in, n, cs);
                 il_ready = true;
                 return;

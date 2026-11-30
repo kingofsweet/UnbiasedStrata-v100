@@ -1341,8 +1341,12 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (!mix_q8_done) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
-                    (int) nv, T, cs);
+        const int htype = sub ? dhead_type_ : head_->type();
+        const void* hw = sub ? dhead_ : head_->weights();
+        if (T == 1 && strata::kernels::native_mmvq_il_supported(htype, 1, (int) nv))
+            strata::kernels::native_mmvq_il(htype, hw, xq_, nullptr, head_logits_, (int) N, (int) nv, 1, cs);
+        else
+            native_mmvq(htype, hw, xq_, head_logits_, (int) N, (int) nv, T, cs);
         g_mp.stamp(14, cs);
         if (coupled_rec_) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft

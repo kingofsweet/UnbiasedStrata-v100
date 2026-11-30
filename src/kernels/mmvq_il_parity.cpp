@@ -105,7 +105,8 @@ int run_case(const Case& c, bool bench, cudaStream_t s) {
             return 1;
     }
     int bad = 0;
-    for (int T = 1; T <= 4; ++T) {
+    const int max_T = (std::getenv("STRATA_IL_T5") && std::atoi(std::getenv("STRATA_IL_T5")) != 0) ? 5 : 4;
+    for (int T = 1; T <= max_T; ++T) {
         std::vector<float> x((std::size_t) T * c.n_in);
         std::normal_distribution<float> nd(0.f, 1.f);
         for (auto& v : x) v = nd(rng);
@@ -260,8 +261,8 @@ int check_tables() {
                 }
                 if (a != 0 && a != 1 && a != 2 && a != 4) { ++bad; std::printf("FAIL table: rows %d\n", a); }
             }
-    // Volta has its own table (PR 1401): Q6_K at 2 columns, 2560 rows -> 1 row a warp; the Ampere table says 0 there
-    if (native_mmvq_il_rows_for(70, 14, 2, 2560) != 1 || native_mmvq_il_rows_for(86, 14, 2, 2560) != 0) {
+    // Volta has its own table (PR 1401): Q6_K at 2 columns, 12288 rows -> 2 rows a warp; the Ampere table says 0 there
+    if (native_mmvq_il_rows_for(70, 14, 2, 12288) != 2 || native_mmvq_il_rows_for(86, 14, 2, 12288) != 0) {
         ++bad;
         std::printf("FAIL table: the sm_70 table is not the V100's\n");
     }

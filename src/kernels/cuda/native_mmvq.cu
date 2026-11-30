@@ -1515,22 +1515,23 @@ template<> struct B6X<Q6KTraits> {
     __device__ static W wload(const Q6KBlock* __restrict__ w, int iqs) {
         const Q6KTraits::W t = Q6KTraits::load(w, iqs);
         W r;
-        r.vl = t.vl;
-        r.vh = t.vh;
+        // Pre-unpack both signed int8x4 weight vectors ONCE across all NCOLS (replaces vl/vh in W, 0 extra regs)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int vil = (t.vl >> (4 * i)) & 0x0f0f0f0f;
+            const int vih = ((t.vh >> (4 * i)) << 4) & 0x30303030;
+            const int u = (vil | vih) ^ 0x20202020;
+            (i == 0 ? r.vl : r.vh) = u | ((u & 0x20202020) * 6);
+        }
         r.sc[0] = t.scales[0];
         r.sc[1] = t.scales[4];
         r.d = t.d;
         return r;
     }
-    __device__ static float dot(const W& w, const X& x) {   // q6_q8_dot_impl, the scales already in registers
+    __device__ static float dot(const W& w, const X& x) {   // q6_q8_dot_impl, weights & scales already unpacked
         float sumf = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int vil = (w.vl >> (4 * i)) & 0x0f0f0f0f;
-            const int vih = ((w.vh >> (4 * i)) << 4) & 0x30303030;
-            const int vi = __vsubss4(vil | vih, 0x20202020);
-            sumf += x.d8[i] * (STRATA_DP4A(vi, x.u[i], 0) * w.sc[i]);
-        }
+        sumf += x.d8[0] * (STRATA_DP4A(w.vl, x.u[0], 0) * w.sc[0]);
+        sumf += x.d8[1] * (STRATA_DP4A(w.vh, x.u[1], 0) * w.sc[1]);
         return w.d * sumf;
     }
 };
@@ -1766,13 +1767,13 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
         if (g_b6_rows <= 0 || !g_multi_exact || s26_tsum_on() || n_in / F::DIV < 1) return false;
         const int rows = g_b6_rows == 1 ? 2 : g_b6_rows;
         const dim3 threads(WARP, WARPS);
-        if constexpr (std::is_same<F, Q5KTraits>::value && NCOLS >= 2 && NCOLS <= 4) {   // v100opt head10 (lab)
+        if constexpr (std::is_same<F, Q5KTraits>::value && NCOLS >= 2 && NCOLS <= 5) {   // v100opt head10 (lab)
             if (b6_head10_on() && rows == 2 && n_in / F::DIV == 10) {
                 b6_head10_kernel<F, NCOLS, 2><<<unsigned((n_out + 1) / 2), dim3(WARP, WARPS + 1), 0, s>>>(w, x, y, n_in, n_out);
                 return true;
             }
         }
-        if constexpr (std::is_same<F, IQ4XSTraits>::value && NCOLS >= 2 && NCOLS <= 4) {   // v100opt iq4w3 (lab)
+        if constexpr (std::is_same<F, IQ4XSTraits>::value && NCOLS >= 2 && NCOLS <= 5) {   // v100opt iq4w3 (lab)
             if (b6_iq4w3_on() && rows == 2 && n_in / F::DIV == 10) {
                 b6_nw_kernel<F, NCOLS, 2, 3><<<unsigned((n_out + 1) / 2), dim3(WARP, 3), 0, s>>>(w, x, y, n_in, n_out);
                 return true;
@@ -1901,6 +1902,7 @@ void launch_slots(const S& slots, int count, int n_in, int n_out, cudaStream_t s
 struct IlIQ4XS {
     using F = IQ4XSTraits;
     static constexpr bool PM = true;
+    static constexpr bool SHARE_ROWS = false;
     template <int NC, class X>
     __device__ static void apply(const F::W& r, const X& x, int kby, int iqs, float (&out)[NC]) {
         const int b = kby + iqs / 4;
@@ -1929,29 +1931,55 @@ struct IlIQ4XS {
 struct IlQ4K {
     using F = Q4KTraits;
     static constexpr bool PM = false;
-    template <int NC, class X>
-    __device__ static void apply(const F::W& r, const X& x, int kby, int iqs, float (&out)[NC]) {
+    static constexpr bool SHARE_ROWS = true;
+    template <int NC, int R, class X>
+    __device__ static void apply_rows(const F::Block* __restrict__ w, int row0, int n_out, int bpr, int kbx, int kqs,
+                                      const X& x, float (&acc_v)[R][NC]) {
+        const int kby = kbx * F::KBY;
+        const int bq8_offset = 2 * ((kqs / 2) / 4);
         int u[4][NC];
         float d8[2][NC];
+        int dot2[2][NC];
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            const int b = kby + r.bq8_offset + i;
-            x.u(b, (iqs / 2) % 4, u[2 * i]);
-            x.u(b, (iqs / 2) % 4 + 4, u[2 * i + 1]);
+            const int b = kby + bq8_offset + i;
+            x.u(b, (kqs / 2) % 4, u[2 * i]);
+            x.u(b, (kqs / 2) % 4 + 4, u[2 * i + 1]);
             x.scales(b, d8[i]);
-        }
-        const uint8_t* sc = reinterpret_cast<const uint8_t*>(r.aux);
 #pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            const int uc[4] = {u[0][c], u[1][c], u[2][c], u[3][c]};
-            const float dc[2] = {d8[0][c], d8[1][c]};
-            out[c] = q4_q8_dot_impl(r.v, uc, sc, sc + 2, r.dm, dc);
+            for (int c = 0; c < NC; ++c)
+                dot2[i][c] = STRATA_DP4A(0x01010101, u[2 * i + 1][c], STRATA_DP4A(0x01010101, u[2 * i][c], 0));
+        }
+#pragma unroll
+        for (int ri = 0; ri < R; ++ri) {
+            const int row = min(row0 + ri, n_out - 1);
+            const F::W r = F::load(w + std::size_t(row) * bpr + kbx, kqs);
+            int v0[2], v1[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                v0[i] = (r.v[0] >> (4 * i)) & 0x0f0f0f0f;
+                v1[i] = (r.v[1] >> (4 * i)) & 0x0f0f0f0f;
+            }
+            const uint8_t* sc = reinterpret_cast<const uint8_t*>(r.aux);
+            const float2 dm4f = __half22float2(r.dm);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const int dot1 = STRATA_DP4A(v1[i], u[2 * i + 1][c], STRATA_DP4A(v0[i], u[2 * i][c], 0));
+                    sumf_d += d8[i][c] * (dot1 * sc[i]);
+                    sumf_m += d8[i][c] * (dot2[i][c] * sc[2 + i]);
+                }
+                acc_v[ri][c] += dm4f.x * sumf_d - dm4f.y * sumf_m;
+            }
         }
     }
 };
 struct IlQ5K {
     using F = Q5KTraits;
     static constexpr bool PM = false;
+    static constexpr bool SHARE_ROWS = false;
     template <int NC, class X>
     __device__ static void apply(const F::W& r, const X& x, int kby, int iqs, float (&out)[NC]) {
         int u[4][NC];
@@ -1977,6 +2005,7 @@ struct IlQ5K {
 struct IlQ3K {
     using F = Q3KTraits;
     static constexpr bool PM = false;
+    static constexpr bool SHARE_ROWS = false;
     template <int NC, class X>
     __device__ static void apply(const F::W& r, const X& x, int kby, int iqs, float (&out)[NC]) {
         int u[4][NC];
@@ -2015,30 +2044,50 @@ struct IlQ3K {
 struct IlQ6K {
     using F = Q6KTraits;
     static constexpr bool PM = false;
-    template <int NC, class X>
-    __device__ static void apply(const F::W& r, const X& x, int kby, int iqs, float (&out)[NC]) {
+    static constexpr bool SHARE_ROWS = true;
+    template <int NC, int R, class X>
+    __device__ static void apply_rows(const F::Block* __restrict__ w, int row0, int n_out, int bpr, int kbx, int kqs,
+                                      const X& x, float (&acc_v)[R][NC]) {
+        const int kby = kbx * F::KBY;
+        const int bq8_offset = 4 * (kqs / 16) + (kqs % 16) / 8;
         int u[2][NC];
         float d8[2][NC];
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            x.u(kby + r.bq8_offset + 2 * i, iqs % 8, u[i]);
-            x.scales(kby + r.bq8_offset + 2 * i, d8[i]);
+            x.u(kby + bq8_offset + 2 * i, kqs % 8, u[i]);
+            x.scales(kby + bq8_offset + 2 * i, d8[i]);
         }
 #pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            const int uc[2] = {u[0][c], u[1][c]};
-            const float dc[2] = {d8[0][c], d8[1][c]};
-            out[c] = q6_q8_dot_impl(r.vl, r.vh, uc, r.scales, r.d, dc);
+        for (int ri = 0; ri < R; ++ri) {
+            const int row = min(row0 + ri, n_out - 1);
+            const F::W r = F::load(w + std::size_t(row) * bpr + kbx, kqs);
+            int vi[2], sc[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                sc[i] = r.scales[4 * i];
+                const int vil = (r.vl >> (4 * i)) & 0x0f0f0f0f;
+                const int vih = ((r.vh >> (4 * i)) << 4) & 0x30303030;
+                const int t = (vil | vih) ^ 0x20202020;
+                vi[i] = t | ((t & 0x20202020) * 6);
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                float sumf = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 2; ++i) sumf += d8[i][c] * (STRATA_DP4A(vi[i], u[i][c], 0) * sc[i]);
+                acc_v[ri][c] += r.d * sumf;
+            }
         }
     }
 };
 
-template <typename I, int NC, int R>
+template <typename I, int NC, int R, bool U1 = false>
 __launch_bounds__(4 * WARP)
 __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w, const int* __restrict__ xq,
                                       const float* __restrict__ xd, float* __restrict__ y, int n_in, int n_out) {
     using F = typename I::F;
     constexpr int SUB = WARP / F::T;   // weight blocks a chunk covers
+    constexpr int U = U1 ? 1 : 4;
     const int lane = int(threadIdx.x) & (WARP - 1);
     const auto x = q8_1_cols<NC, I::PM>(xq, xd, n_in / Q8K);
     const int bpr = n_in / F::DIV;
@@ -2048,26 +2097,30 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
     // instances fewer registers (the fork measured Q6_K's at 3 columns 10-50% slower).
     for (int grp = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5); grp * R < n_out; grp += int(gridDim.x) * 4) {
         const int row0 = grp * R;
-        float acc[4][R][NC];
+        float acc[U][R][NC];
 #pragma unroll
-        for (int v = 0; v < 4; ++v)
+        for (int v = 0; v < U; ++v)
 #pragma unroll
             for (int i = 0; i < R; ++i)
 #pragma unroll
                 for (int c = 0; c < NC; ++c) acc[v][i][c] = 0.0f;
-        for (int m0 = 0; m0 < nm; m0 += 4) {
+        for (int m0 = 0; m0 < nm; m0 += U) {
 #pragma unroll
-            for (int v = 0; v < 4; ++v) {
+            for (int v = 0; v < U; ++v) {
                 const int kbx = SUB * (m0 + v) + lane / F::T;
                 if (kbx < bpr) {
+                    if constexpr (I::SHARE_ROWS) {
+                        I::template apply_rows<NC, R>(w, row0, n_out, bpr, kbx, kqs, x, acc[v]);
+                    } else {
 #pragma unroll
-                    for (int i = 0; i < R; ++i) {
-                        const int row = min(row0 + i, n_out - 1);   // a partial last group recomputes its last row
-                        const typename F::W wv = F::load(w + std::size_t(row) * bpr + kbx, kqs);
-                        float o[NC];
-                        I::template apply<NC>(wv, x, kbx * F::KBY, kqs, o);
+                        for (int i = 0; i < R; ++i) {
+                            const int row = min(row0 + i, n_out - 1);   // a partial last group recomputes its last row
+                            const typename F::W wv = F::load(w + std::size_t(row) * bpr + kbx, kqs);
+                            float o[NC];
+                            I::template apply<NC>(wv, x, kbx * F::KBY, kqs, o);
 #pragma unroll
-                        for (int c = 0; c < NC; ++c) acc[v][i][c] += o[c];
+                            for (int c = 0; c < NC; ++c) acc[v][i][c] += o[c];
+                        }
                     }
                 }
             }
@@ -2077,31 +2130,40 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
                 float s = acc[0][i][c];
-                s += acc[1][i][c];
-                s += acc[2][i][c];
-                s += acc[3][i][c];
+                if constexpr (!U1) {
+                    s += acc[1][i][c];
+                    s += acc[2][i][c];
+                    s += acc[3][i][c];
+                }
                 s = warp_sum(s);
                 if (lane == 0 && row0 + i < n_out) y[std::size_t(c) * n_out + row0 + i] = s;
             }
     }
 }
 
+bool il_u1_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_IL_U1"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
+}
+
 template <typename I, int R>
 void launch_il(const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     const auto* w = static_cast<const typename I::F::Block*>(weights);
     const unsigned blocks = unsigned(((n_out + R - 1) / R + 3) / 4);
+    const bool u1 = il_u1_on();
     if (ncols == 1) {   // 143-dense: one column reads the plain q8_1 blocks (x_il is then the caller's x_q8_1)
-        native_mmvq_il_kernel<I, 1, R><<<blocks, 4 * WARP, 0, s>>>(w, static_cast<const int*>(x_il), nullptr, y, n_in, n_out);
+        if (u1) native_mmvq_il_kernel<I, 1, R, true><<<blocks, 4 * WARP, 0, s>>>(w, static_cast<const int*>(x_il), nullptr, y, n_in, n_out);
+        else native_mmvq_il_kernel<I, 1, R, false><<<blocks, 4 * WARP, 0, s>>>(w, static_cast<const int*>(x_il), nullptr, y, n_in, n_out);
         return;
     }
     const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
     const int* xq = I::PM ? parts.pm : parts.bm;
     const float* xd = parts.d;
     switch (ncols) {
-#define STRATA_IL_CASE(N) case N: native_mmvq_il_kernel<I, N, R><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); break;
-        STRATA_IL_CASE(2) STRATA_IL_CASE(3) STRATA_IL_CASE(4)
+#define STRATA_IL_CASE(N) case N: if (u1) native_mmvq_il_kernel<I, N, R, true><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); else native_mmvq_il_kernel<I, N, R, false><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); break;
+        STRATA_IL_CASE(2) STRATA_IL_CASE(3) STRATA_IL_CASE(4) STRATA_IL_CASE(5)
 #undef STRATA_IL_CASE
-        default: throw std::invalid_argument("native_mmvq_il requires 1 <= ncols <= 4");
+        default: throw std::invalid_argument("native_mmvq_il requires 1 <= ncols <= 5");
     }
 }
 
@@ -3344,7 +3406,7 @@ std::size_t native_q8_1_il_bytes(int n_in, int ncols) {
 
 void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in, int ncols, void* stream) {
     validate_shape(n_in, ncols);
-    if (ncols < 2 || ncols > 4) throw std::invalid_argument("native_quantize_q8_1_il requires 2 <= ncols <= 4");
+    if (ncols < 2 || ncols > 5) throw std::invalid_argument("native_quantize_q8_1_il requires 2 <= ncols <= 5");
     validate_pointer(x);
     validate_pointer(x_q8_1);
     validate_pointer(x_il);
@@ -3361,7 +3423,7 @@ void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in,
 
 void native_q8_1_interleave(const void* x_q8_1, void* x_il, int n_in, int ncols, void* stream) {
     validate_shape(n_in, ncols);
-    if (ncols < 2 || ncols > 4) throw std::invalid_argument("native_q8_1_interleave requires 2 <= ncols <= 4");
+    if (ncols < 2 || ncols > 5) throw std::invalid_argument("native_q8_1_interleave requires 2 <= ncols <= 5");
     validate_pointer(x_q8_1);
     validate_pointer(x_il);
     validate_stream(stream);
@@ -3398,10 +3460,18 @@ constexpr IlRows kIlRowsShared[] = {   // sm_86 + sm_120, and the fallback for e
 // rows count whose every measured shape takes at least 3% off native_mmvq's time (e.g. the Q5_K head at 3 columns
 // 1094 -> 821 us, Q6_K 12288 rows 68.9 -> 47.9 us), else 0; unmeasured classes take a neighbour's value (PR 1401)
 constexpr IlRows kIlRows_70[] = {
-    {23, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 4, 2, 2, 2}}},   // IQ4_XS
+    {23, {{0, 2, 0, 2, 2}, {0, 2, 2, 2, 2}, {0, 4, 2, 2, 2}}},   // IQ4_XS
     {12, {{0, 2, 2, 4, 4}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q4_K
-    {13, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 1, 2, 2, 2}}},   // Q5_K
-    {14, {{0, 1, 1, 1, 1}, {0, 2, 2, 2, 2}, {0, 2, 2, 4, 2}}},   // Q6_K
+    {13, {{0, 2, 0, 0, 0}, {0, 2, 0, 0, 4}, {0, 1, 0, 0, 0}}},   // Q5_K (B6_HEAD10 wins cls>=2 except head T=3)
+    {14, {{0, 0, 2, 2, 2}, {0, 0, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q6_K (apply_rows: rows2 wins T=2,3,4)
+};
+// Volta (sm_70) with STRATA_IL_U1=1 (U=1 sequential float acc -> cuts REG pressure 1.5-2x on Volta;
+// Q5_K head T=1 586->512 us, T=2 635->589 us, T=4 940->765 us; Q6_K T=1 41.5->36.1 us; Q4_K T=3 32.1->26.8 us)
+constexpr IlRows kIlRows_70_u1[] = {
+    {23, {{0, 0, 0, 4, 0}, {0, 4, 2, 4, 4}, {0, 2, 2, 4, 4}}},   // IQ4_XS
+    {12, {{0, 2, 2, 4, 4}, {0, 0, 4, 4, 4}, {0, 2, 2, 2, 2}}},   // Q4_K
+    {13, {{0, 2, 2, 0, 0}, {0, 1, 0, 0, 0}, {0, 2, 2, 2, 2}}},   // Q5_K (head n_out>=32768 handled below: T=2->2, T=4/5->4)
+    {14, {{0, 0, 1, 4, 4}, {0, 1, 1, 1, 1}, {0, 2, 2, 1, 2}}},   // Q6_K
 };
 // Pascal (sm_60), read off mmvq_il_parity --bench --emit-table on a Tesla P100-PCIE-16GB (three runs, identical
 // tables), the same 3% rule.  Pascal has no dp4a (strata_dp4a: four vmad), so the kernels are compute-bound and more rows a
@@ -3455,9 +3525,33 @@ constexpr Il1Rows kIl1Rows_61[] = {
     {13, {0, 0, 0, 2, 2}},   // Q5_K
     {11, {0, 0, 2, 2, 2}},   // Q3_K
 };
+// Volta (sm_70): V100-PCIE-16GB T=1 measured wins (IQ4_XS 29.6->23.0 us, Q4_K 25.1->23.4 us, Q5_K head 586.6->543.9 us)
+constexpr Il1Rows kIl1Rows_70[] = {
+    {23, {0, 1, 1, 1, 1}},   // IQ4_XS
+    {12, {0, 0, 2, 2, 2}},   // Q4_K
+    {13, {0, 0, 0, 0, 2}},   // Q5_K head (248320 rows)
+};
+constexpr Il1Rows kIl1Rows_70_u1[] = {
+    {23, {0, 1, 1, 2, 2}},   // IQ4_XS (29.6->23.1, 19.4->16.4, 34.0->27.0)
+    {12, {0, 0, 1, 1, 1}},   // Q4_K   (25.1->22.2, 16.8->15.2)
+    {13, {0, 0, 1, 1, 1}},   // Q5_K   (head 586.3->512.0, 12288 32.8->30.5, 10240 28.0->25.8)
+    {14, {0, 0, 1, 1, 1}},   // Q6_K   (12288 41.5->36.1, 10240 34.7->31.1, 6144 22.9->20.3)
+};
+// Volta (sm_70) T=5 measured table with STRATA_IL_U1=1 (Q5_K head 1222->904 us, Q4_K 55.7->37.8 us, IQ4_XS 43.9->31.2 us)
+constexpr Il1Rows kIl5Rows_70_u1[] = {
+    {23, {0, 4, 4, 4, 4}},   // IQ4_XS
+    {12, {0, 0, 2, 4, 4}},   // Q4_K
+    {13, {0, 2, 2, 2, 2}},   // Q5_K (incl. LM head 248320: 1221.8->903.5 us)
+    {14, {0, 0, 2, 4, 4}},   // Q6_K
+};
+bool il_t5_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_IL_T5"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
+}
 struct Il1Arch { int cc; const Il1Rows* t; size_t n; };
 constexpr Il1Arch kIl1Arch[] = {
     {61, kIl1Rows_61, sizeof(kIl1Rows_61) / sizeof(Il1Rows)},
+    {70, kIl1Rows_70, sizeof(kIl1Rows_70) / sizeof(Il1Rows)},
     {86, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},
 };
 bool il_env_on(const char* name) {
@@ -3509,12 +3603,18 @@ const std::vector<IlEnvRow>& il_env_rows() {
 // The rows a warp for a card of compute capability `cc` (major * 10 + minor); 0: native_mmvq's kernels.  Pure, so a test
 // can check every architecture's table without that card.
 int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
-    if (ncols < 1 || ncols > 4) return 0;
+    const int max_nc = il_t5_on() ? 5 : 4;
+    if (ncols < 1 || ncols > max_nc) return 0;
     const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
     for (const IlEnvRow& e : il_env_rows())
         if (e.type == type && e.ncols == ncols) return e.r[cls];
     if (ncols == 1) {   // 143-dense: one column (the plain q8_1 blocks, no interleaved copy); STRATA_MMVQ_IL_T1=0 turns it off
         if (!il_t1_on()) return 0;
+        if (cc == 70 && il_u1_on()) {
+            for (const Il1Rows& r : kIl1Rows_70_u1)
+                if (r.type == type) return r.r[cls];
+            return 0;
+        }
         for (const Il1Arch& a : kIl1Arch)
             if (a.cc == cc)
                 for (size_t i = 0; i < a.n; ++i)
@@ -3522,12 +3622,28 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
         return 0;
     }
     if (type == 11 && !il_q3k_on()) return 0;   // STRATA_MMVQ_IL_Q3K=0: Q3_K keeps native_mmvq's kernels
+    const int nc_idx = (ncols == 5 ? 4 : ncols) - 2;
+    if (cc == 70 && il_u1_on()) {
+        if (ncols == 5) {
+            for (const Il1Rows& r : kIl5Rows_70_u1)
+                if (r.type == type) return r.r[cls];
+            return 0;
+        }
+        if (type == 13 && n_out >= 32768) {
+            if (ncols == 2) return 2;
+            if (ncols == 4) return 4;
+            return 0;
+        }
+        for (const IlRows& r : kIlRows_70_u1)
+            if (r.type == type) return r.r[nc_idx][cls];
+        return 0;
+    }
     const IlRows* t = kIlRowsShared;
     size_t n = sizeof(kIlRowsShared) / sizeof(IlRows);
     for (const IlArch& a : kIlArch)
         if (a.cc == cc && a.t != nullptr) { t = a.t; n = a.n; }
     for (size_t i = 0; i < n; ++i)
-        if (t[i].type == type) return t[i].r[ncols - 2][cls];
+        if (t[i].type == type) return t[i].r[nc_idx][cls];
     return 0;
 }
 namespace {
@@ -3578,7 +3694,8 @@ bool il_arch_ok() {
 }  // namespace
 
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
-    if (ncols < 1 || ncols > 4 || !g_multi_exact || !il_arch_ok()) return false;
+    const int max_nc = il_t5_on() ? 5 : 4;
+    if (ncols < 1 || ncols > max_nc || !g_multi_exact || !il_arch_ok()) return false;
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&
            (ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 11);
 }
