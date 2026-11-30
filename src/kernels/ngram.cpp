@@ -565,7 +565,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // MADV_WILLNEED, a hint that cannot change a value: an unfetched page is faulted by the read) while this window is read.
     constexpr size_t kWin = 4096;   // rows a window
     auto hint = [&](size_t a, size_t b) {
-        if (impl_->data == nullptr || !g_ple_prefetch) return;
+        if (impl_->data == nullptr || !g_ple_prefetch || impl_->locked) return;
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
         ULONG_PTR k = 0;
@@ -589,7 +589,17 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     for (size_t w = 0; w < n; w += kWin) {
         if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
         const size_t e = std::min(n, w + kWin);
-        for (size_t i = w; i < e; ++i) read_row(rows[i], out + i * PLE_HEAD_DIM);
+        if (impl_->data != nullptr) {
+            for (size_t i = w; i < e; ++i) {
+                const uint32_t r = rows[i];
+                float* dst = out + i * PLE_HEAD_DIM;
+                if (r >= impl_->n_rows) std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                else impl_->decode(impl_->data + (size_t) r * impl_->rb, dst);
+            }
+            impl_->bytes_read += (uint64_t) (e - w) * impl_->rb;
+        } else {
+            for (size_t i = w; i < e; ++i) read_row(rows[i], out + i * PLE_HEAD_DIM);
+        }
     }
     return true;
 }

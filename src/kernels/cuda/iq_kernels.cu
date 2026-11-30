@@ -3787,6 +3787,7 @@ __global__ void __launch_bounds__(256) native_down_amd_kernel(const unsigned lon
 template<int TY> struct GridOf;
 template<> struct GridOf<22> { using T = uint64_t; static constexpr int N = 1024; __device__ static const T* src() { return iq2s_grid; } };
 template<> struct GridOf<16> { using T = uint64_t; static constexpr int N = 256; __device__ static const T* src() { return iq2xxs_grid; } };
+template<> struct GridOf<17> { using T = uint64_t; static constexpr int N = 512; __device__ static const T* src() { return iq2xs_grid; } };
 template<> struct GridOf<18> { using T = uint32_t; static constexpr int N = 256; __device__ static const T* src() { return iq3xxs_grid; } };
 template<> struct GridOf<21> { using T = uint32_t; static constexpr int N = 512; __device__ static const T* src() { return iq3s_grid; } };
 template<> struct GridOf<23> { using T = uint32_t; static constexpr int N = 1; __device__ static const T* src() { return iq3s_grid; } };   // IQ4_XS: no grid
@@ -3797,6 +3798,14 @@ template<> struct GridOf<23> { using T = uint32_t; static constexpr int N = 1; _
 __device__ __forceinline__ int nib_mask(uint32_t n) {
     const uint32_t b = __umul24(n & 0xFu, 0x204081u) & 0x01010101u;
     return (int) ((b << 8) - b);
+}
+// Exact byte-wise negation of packed positive int8x4 codebook values (every byte in iq2/iq3 grids is in [1, 62]):
+// because no byte is 0, (g ^ 0xFF) + 1 = (256 - g) <= 255 never carries into the next byte.
+// Cuts dp4a count in half vs (dp4a(g^m, u) - dp4a(m, u)) while producing bit-identical integer sums.
+__device__ __forceinline__ int nib_sign_pos4(uint32_t g, uint32_t n) {
+    const uint32_t b = __umul24(n & 0xFu, 0x204081u) & 0x01010101u;
+    const uint32_t m = (b << 8) - b;
+    return (int) ((g ^ m) + b);
 }
 template<int TY, int SG> struct DotG;
 template<int SG> struct DotG<22, SG> { __device__ static __forceinline__ float f(const void* vbq, const block_q8_1* bq8_1, int kbx, int iqs,
@@ -3933,6 +3942,40 @@ template<int SG> struct DotG<16, SG> { __device__ static __forceinline__ float f
     return d * sumi;
 } };
 
+// IQ2_XS: vec_dot_iq2_xs_q8_1 with the grid in LDS - the same integers, the same floats
+template<int SG> struct DotG<17, SG> { __device__ static __forceinline__ float f(const void* vbq, const block_q8_1* bq8_1, int kbx, int iqs,
+                                                      const uint64_t* grid) {
+    const block_iq2_xs* bq2 = (const block_iq2_xs*) vbq + kbx;
+    const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs + 0), get_int_b2(bq2->qs, iqs + 1));
+    const uint16_t* q2 = (const uint16_t*) &q2_packed;
+    const int ls0 = bq2->scales[iqs / 2] & 0x0F;
+    const int ls1 = bq2->scales[iqs / 2] >> 4;
+    int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const uint2 grid_pos = *(const uint2*) (grid + (q2[l0 / 2] & 0x1FF));
+        const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
+        const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
+        int& acc = l0 < 4 ? sumi0 : sumi1;
+        if constexpr (SG == 1) {
+            const uint32_t v = q2[l0 / 2] >> 9, sg = v | ((__popc(v) & 1) << 7);
+            const int m0 = nib_mask(sg), m1 = nib_mask(sg >> 4);
+            acc = ggml_cuda_dp4a((int) grid_pos.x ^ m0, u0, acc);
+            acc = ggml_cuda_dp4a((int) grid_pos.y ^ m1, u1, acc);
+            acc -= ggml_cuda_dp4a(m1, u1, ggml_cuda_dp4a(m0, u0, 0));
+        } else {
+            const uint32_t signs = unpack_ksigns(q2[l0 / 2] >> 9);
+            const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+            const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+            acc = ggml_cuda_dp4a((int) __vsub4(grid_pos.x ^ signs0, signs0), u0, acc);
+            acc = ggml_cuda_dp4a((int) __vsub4(grid_pos.y ^ signs1, signs1), u1, acc);
+        }
+    }
+    const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
+    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs / 2].ds);
+    return d * sumi;
+} };
+
 template<int SG> struct DotG<23, SG> { __device__ static __forceinline__ float f(const void* vbq, const block_q8_1* bq8_1, int kbx, int iqs,
                                                       const uint32_t*) { return vec_dot_iq4_xs_q8_1(vbq, bq8_1, kbx, iqs); } };
 
@@ -3960,21 +4003,52 @@ template<int NT> struct DotGM<16, NT> {
         for (int k0 = 0; k0 < 8; k0 += 2) {
             const uint2 grid_pos = *(const uint2*) (grid + aux8[k0 / 2]);
             const uint32_t v = (aux32 >> (7 * k0 / 2)) & 0x7F, sg = v | ((__popc(v) & 1) << 7);
-            const int m0 = nib_mask(sg), m1 = nib_mask(sg >> 4);
-            const int g0 = (int) grid_pos.x ^ m0, g1 = (int) grid_pos.y ^ m1;
+            const int g0 = nib_sign_pos4(grid_pos.x, sg), g1 = nib_sign_pos4(grid_pos.y, sg >> 4);
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
                 const block_q8_1* b = x0 + (size_t) j * xs + iqs / 2;
                 const int u0 = get_int_b4(b->qs, k0 + 0), u1 = get_int_b4(b->qs, k0 + 1);
                 sumi[j] = ggml_cuda_dp4a(g0, u0, sumi[j]);
                 sumi[j] = ggml_cuda_dp4a(g1, u1, sumi[j]);
-                sumi[j] -= ggml_cuda_dp4a(m1, u1, ggml_cuda_dp4a(m0, u0, 0));
             }
         }
         const int ls = aux32 >> 27 | 1;
 #pragma unroll
         for (int j = 0; j < NT; ++j) {
             const int si = sumi[j] * ls / 8;
+            const float d = __half2float(bq2->d) * __low2float(x0[(size_t) j * xs + iqs / 2].ds);
+            out[j] = d * si;
+        }
+    }
+};
+template<int NT> struct DotGM<17, NT> {
+    __device__ static __forceinline__ void f(const void* vbq, const block_q8_1* x0, int xs, int kbx, int iqs,
+                                             const uint64_t* grid, float* out) {
+        const block_iq2_xs* bq2 = (const block_iq2_xs*) vbq + kbx;
+        const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs + 0), get_int_b2(bq2->qs, iqs + 1));
+        const uint16_t* q2 = (const uint16_t*) &q2_packed;
+        const int ls0 = bq2->scales[iqs / 2] & 0x0F;
+        const int ls1 = bq2->scales[iqs / 2] >> 4;
+        int sumi0[NT], sumi1[NT];
+#pragma unroll
+        for (int j = 0; j < NT; ++j) { sumi0[j] = 0; sumi1[j] = 0; }
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint2 grid_pos = *(const uint2*) (grid + (q2[l0 / 2] & 0x1FF));
+            const uint32_t v = q2[l0 / 2] >> 9, sg = v | ((__popc(v) & 1) << 7);
+            const int g0 = nib_sign_pos4(grid_pos.x, sg), g1 = nib_sign_pos4(grid_pos.y, sg >> 4);
+            int* acc = l0 < 4 ? sumi0 : sumi1;
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                const block_q8_1* b = x0 + (size_t) j * xs + iqs / 2;
+                const int u0 = get_int_b4(b->qs, l0 + 0), u1 = get_int_b4(b->qs, l0 + 1);
+                acc[j] = ggml_cuda_dp4a(g0, u0, acc[j]);
+                acc[j] = ggml_cuda_dp4a(g1, u1, acc[j]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            const int si = (sumi0[j] * ls0 + sumi1[j] * ls1 + (sumi0[j] + sumi1[j]) / 2) / 4;
             const float d = __half2float(bq2->d) * __low2float(x0[(size_t) j * xs + iqs / 2].ds);
             out[j] = d * si;
         }
@@ -3993,16 +4067,14 @@ template<int NT> struct DotGM<18, NT> {
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const int2 grid_pos = make_int2(grid[q3[l0 + 0]], grid[q3[l0 + 1]]);
-            const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
-            const int m0 = nib_mask(signs), m1 = nib_mask(signs >> 4);
-            const int g0 = grid_pos.x ^ m0, g1 = grid_pos.y ^ m1;
+            const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7F, sg = v | ((__popc(v) & 1) << 7);
+            const int g0 = nib_sign_pos4((uint32_t) grid_pos.x, sg), g1 = nib_sign_pos4((uint32_t) grid_pos.y, sg >> 4);
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
                 const block_q8_1* b = x0 + (size_t) j * xs + iqs / 2;
                 const int u0 = get_int_b4(b->qs, l0 + 0), u1 = get_int_b4(b->qs, l0 + 1);
                 sumi[j] = ggml_cuda_dp4a(g0, u0, sumi[j]);
                 sumi[j] = ggml_cuda_dp4a(g1, u1, sumi[j]);
-                sumi[j] -= ggml_cuda_dp4a(m1, u1, ggml_cuda_dp4a(m0, u0, 0));
             }
         }
         const int ls = aux32 >> 28;
@@ -4030,15 +4102,14 @@ template<int NT> struct DotGM<21, NT> {
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const int2 grid_pos = make_int2(grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
                                             grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
-            const int m0 = nib_mask(signs_packed_8[l0 / 2]), m1 = nib_mask(signs_packed_8[l0 / 2] >> 4);
-            const int g0 = grid_pos.x ^ m0, g1 = grid_pos.y ^ m1;
+            const uint32_t sg = signs_packed_8[l0 / 2];
+            const int g0 = nib_sign_pos4((uint32_t) grid_pos.x, sg), g1 = nib_sign_pos4((uint32_t) grid_pos.y, sg >> 4);
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
                 const block_q8_1* b = x0 + (size_t) j * xs + iqs / 2;
                 const int u0 = get_int_b4(b->qs, l0 + 0), u1 = get_int_b4(b->qs, l0 + 1);
                 sumi[j] = ggml_cuda_dp4a(g0, u0, sumi[j]);
                 sumi[j] = ggml_cuda_dp4a(g1, u1, sumi[j]);
-                sumi[j] -= ggml_cuda_dp4a(m1, u1, ggml_cuda_dp4a(m0, u0, 0));
             }
         }
         const int sc = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
@@ -4066,17 +4137,16 @@ template<int NT> struct DotGM<22, NT> {
         for (int j = 0; j < NT; ++j) { s0[j] = 0; s1[j] = 0; }
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int* grid_pos = (const int*) (grid + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
-            const int m0 = nib_mask(signs_packed_8[l0 / 2]), m1 = nib_mask(signs_packed_8[l0 / 2] >> 4);
-            const int g0 = grid_pos[0] ^ m0, g1 = grid_pos[1] ^ m1;
+            const uint2 grid_pos = *(const uint2*) (grid + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
+            const uint32_t sg = signs_packed_8[l0 / 2];
+            const int g0 = nib_sign_pos4(grid_pos.x, sg), g1 = nib_sign_pos4(grid_pos.y, sg >> 4);
+            int* acc = l0 < 4 ? s0 : s1;
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
                 const block_q8_1* b = x0 + (size_t) j * xs + iqs / 2;
                 const int u0 = get_int_b4(b->qs, l0 + 0), u1 = get_int_b4(b->qs, l0 + 1);
-                int& acc = l0 < 4 ? s0[j] : s1[j];
-                acc = ggml_cuda_dp4a(g0, u0, acc);
-                acc = ggml_cuda_dp4a(g1, u1, acc);
-                acc -= ggml_cuda_dp4a(m1, u1, ggml_cuda_dp4a(m0, u0, 0));
+                acc[j] = ggml_cuda_dp4a(g0, u0, acc[j]);
+                acc[j] = ggml_cuda_dp4a(g1, u1, acc[j]);
             }
         }
 #pragma unroll
@@ -4685,7 +4755,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
 #endif
 #if STRATA_EXP_LAYOUTS
-    const bool fused_gu = em0 == 8 && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23) &&
+    static const bool exp_iq2xs_fuse = [] { const char* v = std::getenv("STRATA_EXP_IQ2XS_FUSE"); return v != nullptr && std::atoi(v) != 0; }();
+    const bool fused_gu = em0 == 8 && ((kExpLds16 && L.gu_type == 16) || (exp_iq2xs_fuse && L.gu_type == 17) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23) &&
                           L.n_ff % 32 == 0;
     if (fused_gu && g_exp_phase != 2) {
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
@@ -4693,15 +4764,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         if (exp_gum_on()) {
             switch (L.gu_type) {
                 case 16: native_gu_lanes_kernel<16, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+                case 17: native_gu_lanes_kernel<17, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                 case 18: native_gu_lanes_kernel<18, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                 case 21: native_gu_lanes_kernel<21, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                 case 23: native_gu_lanes_kernel<23, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-                default: native_gu_lanes_kernel<22, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+                default: native_gu_lanes_kernel<22, false><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             }
         } else
         if (exp_lanes_on()) {
             switch (L.gu_type) {
                 case 16: native_gu_lanes_kernel<16><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+                case 17: native_gu_lanes_kernel<17><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                 case 18: native_gu_lanes_kernel<18><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                 case 21: native_gu_lanes_kernel<21><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                 case 23: native_gu_lanes_kernel<23><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
@@ -4710,6 +4783,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         } else
         switch (L.gu_type) {
             case 16: native_gu_fused_kernel<16><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 17: native_gu_fused_kernel<17><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 18: native_gu_fused_kernel<18><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 21: native_gu_fused_kernel<21><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 23: native_gu_fused_kernel<23><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;

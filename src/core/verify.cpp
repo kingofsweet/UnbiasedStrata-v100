@@ -2683,7 +2683,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 20, grp);
             stamp(l, 21, grp);
             stamp(l, 22, grp);
-            if (l == 0 && ss.ple.ready() && ple_stage())
+            static const bool ple_prestage_env = [] {
+                const char* v = std::getenv("STRATA_PLE_PRESTAGE");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
+            const bool ple_prestaged = ple_prestage_env && ss.ple.ready() && ss.ple.table->locked();
+            if (l == 0 && ss.ple.ready() && ple_stage() && !ple_prestaged)
                 wait_flag_ge(m_flag_, ring, cs);   // layer 0 must wait for host PLE gather before layer 1 reads m_ple_
             else
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
@@ -3495,7 +3500,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const Clock::time_point t0 = Clock::now();
     if (!pre && !staged_) stage_inputs(T, tokens, pos0);
     staged_ = false;
-    const bool do_ple = ss.ple.ready() && ple_stage();
+    bool do_ple = ss.ple.ready() && ple_stage();
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];
     if (do_ple) {
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
@@ -3504,6 +3509,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             prev[0] = prev[1];
             prev[1] = tokens[t];
             ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
+        }
+        static const bool ple_prestage_env = [] {
+            const char* v = std::getenv("STRATA_PLE_PRESTAGE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (!pre && ple_prestage_env && ss.ple.table->locked()) {
+            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            _mm_sfence();
+            do_ple = false;
         }
     }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -4804,6 +4819,18 @@ void Verifier::pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_
             prev[1] = tokens[t];
             ss.ple.table->prefetch_rows(pl_ple_rows_.data() + t * PLE_N_HEADS);
         }
+        static const bool ple_prestage_env = [] {
+            const char* v = std::getenv("STRATA_PLE_PRESTAGE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (ple_prestage_env && ss.ple.table->locked()) {
+            std::string ple_err;
+            if (ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, ple_err)) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                _mm_sfence();
+                fl_ple_ = false;
+            }
+        }
     }
     pl_prev_[0] = ple_prev[0];
     pl_prev_[1] = ple_prev[1];
@@ -5054,7 +5081,7 @@ int Verifier::service_plan(PoolMultiFn plan_pool, void* user, const bool* last_a
         }
         // Zero CPU misses on this layer: finish immediately without stalling behind another GPU's CPU work
         if (fl_k_ == 0 && !gather_ple()) return -1;
-        if (!gpu_plan_ || fl_k_ == 0) *(volatile uint32_t*) h_flag_ = want;
+        if (!gpu_plan_ || (fl_k_ == 0 && fl_ple_)) *(volatile uint32_t*) h_flag_ = want;
         ++fl_k_;
         ms_pool += ms_since(fl_plan_b_);
         fl_since_ms_ = fl_flush_ms_ = now_ms();
