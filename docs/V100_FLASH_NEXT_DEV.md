@@ -1,6 +1,6 @@
 # Qwen3.8-Flash-Next IQ3_XXS — Dual V100 (`qwen3.8-flash-next-strata-dev`)
 
-Validated profile for **2× Tesla V100-PCIE-16GB (`sm_70`, PCIe Gen3, both on NUMA node 1)** + **2× Intel Xeon E5-2697 v4 @ 2.30 GHz (36C/72T, 2 NUMA nodes: node 0 `0-17,36-53`, node 1 `18-35,54-71`)** + **128 GiB RAM**.
+Validated profile for **2× Tesla V100-PCIE-16GB (`sm_70`, PCIe Gen3, both on NUMA node 1)** + **2× Intel Xeon E5-2697 v4 @ 2.30 GHz (36C/72T)** + **128 GiB RAM**.
 
 ## Key Engine Optimizations Included in This Branch
 

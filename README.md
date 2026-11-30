@@ -6,7 +6,7 @@
 > This repository is an **experimental fork** of [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata)
 > heavily tuned for **Qwen3.8-Flash-Next (IQ3_XXS)** on a specific homelab setup:
 > - **GPUs**: **2× Tesla V100-PCIE-16GB (`sm_70`, PCIe Gen3)** — **both attached to NUMA node 1**
-> - **CPUs**: **2× Intel Xeon E5-2697 v4 @ 2.30 GHz** (36 cores / 72 threads, 2 NUMA nodes: node 0 = CPUs `0-17,36-53`, node 1 = CPUs `18-35,54-71`)
+> - **CPUs**: **2× Intel Xeon E5-2697 v4 @ 2.30 GHz** (36 cores / 72 threads)
 > - **RAM**: **128 GiB**
 >
 > - Many optimizations are opt-in via `STRATA_*` environment variables and tailored to `sm_70` / 2×16 GiB VRAM / PCIe Gen3 / dual-socket NUMA CPU-split.
