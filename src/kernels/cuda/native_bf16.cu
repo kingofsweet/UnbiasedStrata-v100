@@ -296,6 +296,94 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
     return true;
 }
 
+// STRATA_MMVF_WIDE=1/2 (opt-in, SM70 HBM2 wide-load BF16 GEMV): 64 threads (2 warps) per block, 128-bit uint4/float4
+// coalesced loads (8 BF16 per thread per iter), single-wave on 80 SMs for n_out=512 (RPB=1: 512 blocks, RPB=2: 256).
+template <int NT, int RPB, bool EXACT_T = true>
+__launch_bounds__(64)
+__global__ void bf16_f32_mmvf_wide_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+                                          float* __restrict__ y, int64_t ldy, int n_in, int n_out, int n_tok) {
+    const int t = threadIdx.x;
+    const int o0 = blockIdx.x * RPB;
+    const int n8 = n_in >> 3;
+    float acc[RPB][NT];
+#pragma unroll
+    for (int r = 0; r < RPB; ++r)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
+    for (int q = t; q < n8; q += 64) {
+        float4 x0[NT], x1[NT];
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            if (EXACT_T || k < n_tok) {
+                const float4* xp = reinterpret_cast<const float4*>(x + (size_t) k * ldx) + (q << 1);
+                x0[k] = __ldg(xp);
+                x1[k] = __ldg(xp + 1);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RPB; ++r) {
+            if (o0 + r >= n_out) break;
+            const uint4 w8 = __ldg(reinterpret_cast<const uint4*>(w + (size_t) (o0 + r) * n_in) + q);
+            const float w0 = f32_from_bf16((uint16_t) w8.x), w1 = f32_from_bf16((uint16_t) (w8.x >> 16));
+            const float w2 = f32_from_bf16((uint16_t) w8.y), w3 = f32_from_bf16((uint16_t) (w8.y >> 16));
+            const float w4 = f32_from_bf16((uint16_t) w8.z), w5 = f32_from_bf16((uint16_t) (w8.z >> 16));
+            const float w6 = f32_from_bf16((uint16_t) w8.w), w7 = f32_from_bf16((uint16_t) (w8.w >> 16));
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                if (EXACT_T || k < n_tok) {
+                    float a = acc[r][k];
+                    a = __fmaf_rn(w0, x0[k].x, a);
+                    a = __fmaf_rn(w1, x0[k].y, a);
+                    a = __fmaf_rn(w2, x0[k].z, a);
+                    a = __fmaf_rn(w3, x0[k].w, a);
+                    a = __fmaf_rn(w4, x1[k].x, a);
+                    a = __fmaf_rn(w5, x1[k].y, a);
+                    a = __fmaf_rn(w6, x1[k].z, a);
+                    a = __fmaf_rn(w7, x1[k].w, a);
+                    acc[r][k] = a;
+                }
+            }
+        }
+    }
+    __shared__ float sm[RPB][NT];
+#pragma unroll
+    for (int r = 0; r < RPB; ++r)
+#pragma unroll
+        for (int k = 0; k < NT; ++k)
+            if (EXACT_T || k < n_tok) acc[r][k] = mmvf_warp_sum(acc[r][k]);
+    if (t == 32) {
+#pragma unroll
+        for (int r = 0; r < RPB; ++r)
+#pragma unroll
+            for (int k = 0; k < NT; ++k)
+                if (EXACT_T || k < n_tok) sm[r][k] = acc[r][k];
+    }
+    __syncthreads();
+    if (t == 0) {
+#pragma unroll
+        for (int r = 0; r < RPB; ++r)
+            if (o0 + r < n_out)
+#pragma unroll
+                for (int k = 0; k < NT; ++k)
+                    if (EXACT_T || k < n_tok) y[(size_t) k * ldy + o0 + r] = acc[r][k] + sm[r][k];
+    }
+}
+
+template <int RPB>
+void launch_wide(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_in, int n_out, int n_tok,
+                 cudaStream_t st) {
+    const unsigned nb = (unsigned) ((n_out + RPB - 1) / RPB);
+    switch (n_tok) {
+        case 1: bf16_f32_mmvf_wide_kernel<1, RPB, true><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
+        case 2: bf16_f32_mmvf_wide_kernel<2, RPB, true><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
+        case 3: bf16_f32_mmvf_wide_kernel<3, RPB, true><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
+        case 4: bf16_f32_mmvf_wide_kernel<4, RPB, true><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
+        case 5: bf16_f32_mmvf_wide_kernel<5, RPB, true><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
+        case 6: bf16_f32_mmvf_wide_kernel<6, RPB, true><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
+        default: bf16_f32_mmvf_wide_kernel<8, RPB, false><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
+    }
+}
+
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
@@ -303,6 +391,16 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, aligned pointers");
     const cudaStream_t st = (cudaStream_t) stream;
+    static const int wide = [] { const char* v = std::getenv("STRATA_MMVF_WIDE"); return v ? std::atoi(v) : 0; }();
+    if (wide > 0 && n_out >= 256 && n_tok >= 2 && (n_in & 7) == 0 && (ldx & 3) == 0 &&
+        (reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0) {
+        if (wide >= 2) launch_wide<2>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st);
+        else launch_wide<1>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st);
+        const cudaError_t result = cudaGetLastError();
+        if (result != cudaSuccess)
+            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_wide launch: ") + cudaGetErrorString(result));
+        return;
+    }
     static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
     if (rows && n_out >= 64) {
         const int ni = (int) n_in, no = (int) n_out;

@@ -26,6 +26,7 @@
 #include <cfloat>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace strata::kernels {
@@ -84,7 +85,10 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
             if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
         }
         if ((expert & 31) == lane) {
-            values[expert / 32] = -INFINITY;
+            const int win_i = expert >> 5;
+#pragma unroll
+            for (int i = 0; i < 16; ++i)
+                if (i == win_i) values[i] = -INFINITY;
             ids[rank] = expert;
             // Deliberately accumulate by WINNING EXPERT lane, not output rank.
             // Multiple selected experts in one lane add in selection order.
@@ -138,7 +142,10 @@ __global__ void route_multi(const float* __restrict__ logits, int32_t* __restric
             if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
         }
         if ((expert & 31) == lane) {
-            values[expert / 32] = -INFINITY;
+            const int win_i = expert >> 5;
+#pragma unroll
+            for (int i = 0; i < 16; ++i)
+                if (i == win_i) values[i] = -INFINITY;
             ids[rank] = expert;
             selected_sum += best;
         }
@@ -195,7 +202,10 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
             if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
         }
         if ((expert & 31) == lane) {
-            values[expert / 32] = -INFINITY;
+            const int win_i = expert >> 5;
+#pragma unroll
+            for (int i = 0; i < V; ++i)
+                if (i == win_i) values[i] = -INFINITY;
             ids[rank] = expert;
             selected_sum += best;
         }
@@ -304,7 +314,10 @@ __global__ void router_top10_plan_bell_kernel(const float* __restrict__ logits, 
                 if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
             }
             if ((expert & 31) == lane) {
-                values[expert / 32] = -INFINITY;
+                const int win_i = expert >> 5;
+#pragma unroll
+                for (int i = 0; i < 16; ++i)
+                    if (i == win_i) values[i] = -INFINITY;
                 id[rank] = expert;
                 selected_sum += best;   // by WINNING EXPERT lane, as route_multi does
             }
@@ -443,6 +456,7 @@ void native_router_top10_plan_bell(const float* logits, int32_t* ids, float* wei
 }
 // v100opt STRATA_GPU_ROUTER_FUSE=1 (paired with STRATA_GPU_PLAN=1): ONE fused kernel for top-10 +
 // early doorbell (signed ids_out + float4 x_out + *seq=ring FIRST!) + O(log N) warp-shuffle hybrid VRAM plan.
+template <bool FENCE2>
 __launch_bounds__(256, 1)
 __global__ void router_top10_hybrid_bell_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids,
                                                 float* __restrict__ weights, int n_tok, int n_entries,
@@ -503,7 +517,10 @@ __global__ void router_top10_hybrid_bell_kernel(const float* __restrict__ logits
                 if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
             }
             if ((expert & 31) == lane) {
-                values[expert / 32] = -INFINITY;
+                const int win_i = expert >> 5;
+#pragma unroll
+                for (int i = 0; i < 16; ++i)
+                    if (i == win_i) values[i] = -INFINITY;
                 id[rank] = expert;
                 s_ids[tk * 10 + rank] = expert;
                 selected_sum += best;
@@ -540,7 +557,7 @@ __global__ void router_top10_hybrid_bell_kernel(const float* __restrict__ logits
     __syncthreads();
     __threadfence_system();
     if (tid == 0) *(volatile uint32_t*) seq = ring;
-    __threadfence_system();
+    if constexpr (FENCE2) __threadfence_system();
 
     // 3) O(log N) warp-shuffle packed prefix scan for ALL VRAM hits (even when any_miss == true!)
     const int plan_lane = tid & 31, plan_warp = tid >> 5;
@@ -617,9 +634,15 @@ void native_router_top10_hybrid_bell(const float* logits, int32_t* ids, float* w
     if (!stream || n_tok < 1 || n_tok > 8 || !valid(logits, (size_t) n_tok * 512 * 4) ||
         !valid(ids, (size_t) n_tok * 10 * 4) || !valid(weights, (size_t) n_tok * 10 * 4) || n_expert < 1 || capx < 10)
         throw std::invalid_argument("hybrid router fuse requires a stream, 1..8 aligned [n,512]/[n,10] rows and capx >= 10");
-    router_top10_hybrid_bell_kernel<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
-        logits, ids, weights, n_tok, n_tok * 10, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip,
-        ring, x, nx, x_out, ids_out, seq);
+    static const bool fence2 = [] { const char* v = std::getenv("STRATA_DOORBELL_FENCE2"); return !v || v[0] != '0'; }();
+    if (fence2)
+        router_top10_hybrid_bell_kernel<true><<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, ids, weights, n_tok, n_tok * 10, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip,
+            ring, x, nx, x_out, ids_out, seq);
+    else
+        router_top10_hybrid_bell_kernel<false><<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, ids, weights, n_tok, n_tok * 10, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip,
+            ring, x, nx, x_out, ids_out, seq);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

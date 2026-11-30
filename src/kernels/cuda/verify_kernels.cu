@@ -1585,6 +1585,7 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     check("resident_plan");
 }
 namespace {
+template <bool FENCE2>
 __global__ void hybrid_plan_doorbell_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                             int n, int k, int64_t n_x, const int32_t* __restrict__ res, int n_expert,
                                             const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
@@ -1623,7 +1624,7 @@ __global__ void hybrid_plan_doorbell_kernel(const float* __restrict__ x, const i
     __syncthreads();
     __threadfence_system();
     if (tid == 0) *m_seq = ring;
-    __threadfence_system();
+    if constexpr (FENCE2) __threadfence_system();
     // Build VRAM-hits plan directly in device memory while doorbell packet flies over PCIe
     int first = tid, rank = 0, size = 0;
     if (tid < n) {
@@ -1679,9 +1680,15 @@ void hybrid_plan_doorbell(const float* x, const int32_t* ids, int n_entries, int
                           const int32_t* res_layer, int n_expert, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx,
                           float* m_x, int32_t* m_ids, uint32_t* m_seq, uint32_t* skip, uint32_t ring, void* stream) {
-    hybrid_plan_doorbell_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
-        x, ids, n_entries, k, n_x, res_layer, n_expert, cache_base, slot_off, blob,
-        plan, capx, m_x, m_ids, (volatile uint32_t*) m_seq, skip, ring);
+    static const bool fence2 = [] { const char* v = std::getenv("STRATA_DOORBELL_FENCE2"); return !v || v[0] != '0'; }();
+    if (fence2)
+        hybrid_plan_doorbell_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(
+            x, ids, n_entries, k, n_x, res_layer, n_expert, cache_base, slot_off, blob,
+            plan, capx, m_x, m_ids, (volatile uint32_t*) m_seq, skip, ring);
+    else
+        hybrid_plan_doorbell_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(
+            x, ids, n_entries, k, n_x, res_layer, n_expert, cache_base, slot_off, blob,
+            plan, capx, m_x, m_ids, (volatile uint32_t*) m_seq, skip, ring);
     check("hybrid_plan_doorbell");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {

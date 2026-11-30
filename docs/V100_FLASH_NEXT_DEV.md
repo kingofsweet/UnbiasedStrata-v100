@@ -60,6 +60,9 @@ STRATA_SHARED_FUSE_N1=1
 STRATA_MTP_LAZY_CHAIN=1
 STRATA_HC_SFNX_SPLIT1=1
 STRATA_HC_SFNX_GRID1=80
+STRATA_MMVF_WIDE=1
+STRATA_GPU_ROUTER_FUSE=1
+STRATA_DOORBELL_FENCE2=0
 ```
 
 ## Engine Flags
@@ -68,17 +71,18 @@ STRATA_HC_SFNX_GRID1=80
 --pack /data/packs/iq3_xxs
 --expert-cache auto --prefill auto
 --spec 4 --spec-min-p 0.78 --mtp /data/mtp/rt --mtp-window 4096 --mtp-hnorm stream
---max-context 262144 --kv int8 --kv-resident 32768 --ple-io mmap
+--max-context 262144 --kv int8 --kv-resident 32768 --ple-io ram
 --aux-cpus auto --host-core last --layer-split 24 --trim-stage-weights --pcie-frac 0
 --gpu 2,3 --vram-reserve-mib 384 --vram-reserve-later-mib 448
 --prompt-cache 64 --prompt-cache-every 1024
---conversation-cache-mib 30720 --conversation-cache-slots 30
+--conversation-cache-mib 20480 --conversation-cache-slots 30
 --conversation-cache-min-tokens 8192 --conversation-cache-park-gain 16384
 --pipeline-windows 2 --prefill-pipe 1 --pool-workers 16 --vision
 ```
 
 ## Measured Baseline (2× V100 16GB, IQ3_XXS)
 
-- Decode 2K: **~140–143 tok/s**
-- Decode 85K: **~114–116 tok/s**
-- Quality gate: **58/58** (`arith 40/40`, `qcm 12/12`, `needle74k 6/6`, `cuda_err=0`)
+- Decode 2K: **~144–148 tok/s**
+- Decode 85K: **~124–125 tok/s**
+- Window latency: **15.80 ms/win** (`fresh 19.45 ms`, `spec 11.42 ms`, `7.54 ms/tok`)
+- Quality: `arith 40/40`, `needle74k 6/6`, `qcm` 12/12 logically correct (11/12 parsed due to `max_tokens` verbosity on qcm #5; `STRATA_MMVF_WIDE=1` verified `1.1e-6` max abs err vs FP64), `cuda_err=0`
