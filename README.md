@@ -43,6 +43,96 @@ Baseline on **2× V100-PCIE-16GB (`sm_70`, both on NUMA node 1) + 2× Intel Xeon
 
 > *Note: `STRATA_ROUTER_FUSE=1` and `STRATA_SHARED_FUSE_N1=1` are kept in the env block for compatibility but are currently superseded when `STRATA_GPU_PLAN=1` is active (and `STRATA_MMVF_ROWS` is off on V100).*
 
+#### Current `qwen3.8-flash-next-strata-dev` Config (Docker / llama-swap)
+
+```yaml
+qwen3.8-flash-next-strata-dev:
+  name: "Qwen3.8 Flash Next IQ3_XXS (dev)"
+  checkEndpoint: /health
+  useModelName: "qwen3.8-flash-next-iq3_xxs-dev"
+  unloadTimeout: 600
+  cmd: >-
+    docker run --init --rm --name zz-flash-dev
+    --gpus all
+    --cpuset-cpus=0-71
+    --cap-add=SYS_NICE
+    --network host
+    --ulimit memlock=-1
+    -v /path/to/data:/data
+    -v /path/to/bin:/b:ro
+    -e LD_LIBRARY_PATH=/b
+    -e STRATA_CPU_SPLIT=1
+    -e STRATA_CPU_SPLIT_PAR=1
+    -e STRATA_CPU_NUMA_LOCALIZE=1
+    -e STRATA_SM70_TABLE=1
+    -e STRATA_KV_PREFETCH=1
+    -e STRATA_SPLIT_MTP_BATCH=1
+    -e STRATA_PREFILL_CPU_SHARE=auto
+    -e STRATA_EXPDEC=1
+    -e STRATA_EXPDEC_DOWN=1
+    -e STRATA_EXPDEC_DR=2
+    -e STRATA_ROUTE_TAIL_SKIP=0
+    -e STRATA_DEQUANT_WIDE=1
+    -e STRATA_GDN_SPLIT=1
+    -e STRATA_ROUTER_FUSE=1
+    -e STRATA_HANDOFF_PIPE=4
+    -e STRATA_GR_DOWN_TG=1
+    -e STRATA_ATTN_DAILY=1
+    -e STRATA_QIL=1
+    -e STRATA_B6_MMVQ_ROWS=1
+    -e STRATA_SIDE_MIXER=2
+    -e STRATA_QSA_ROWS=1
+    -e STRATA_SELECT_SIMT=1
+    -e STRATA_TOPK_SPLIT=1
+    -e STRATA_EXP_LANES=1
+    -e STRATA_B6_HEAD10=1
+    -e STRATA_B6_IQ4W3=1
+    -e STRATA_HC_Q8=1
+    -e STRATA_HC_SFNX=1
+    -e STRATA_HC_SPLIT_DROP=1
+    -e STRATA_HC_SFNX_GRID0=80
+    -e STRATA_HC_SFNX_QFUSE=1
+    -e STRATA_MOE_FUSE=1
+    -e STRATA_CKPT_POOL=1
+    -e STRATA_CKPT_THREADS=1
+    -e STRATA_MTP_HC_Q8=1
+    -e STRATA_MTP_FUSE_TAIL=1
+    -e STRATA_FUSE_WAIT=2
+    -e STRATA_SKIP_PCIE_GRAPH=1
+    -e STRATA_PLAN_FIRST=1
+    -e STRATA_GPU_PLAN=1
+    -e STRATA_PL_FAST_LAUNCH=1
+    -e STRATA_SHARED_FUSE_N1=1
+    -e STRATA_MTP_LAZY_CHAIN=1
+    -e STRATA_HC_SFNX_SPLIT1=1
+    -e STRATA_HC_SFNX_GRID1=80
+    --entrypoint sh
+    unbiased-strata:latest
+    -c "exec /b/unbiased-strata --engine /b/strata
+        -m /data/models/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+        --port <PORT> --alias qwen3.8-flash-next-iq3_xxs-dev
+        --reasoning on --reasoning-format deepseek --reasoning-effort medium
+        --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --sse-ping-interval 10
+        --mmproj /data/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf --threads 8 --
+        --pack /data/packs/iq3_xxs
+        --native /data/models/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+        --ple-gguf /data/models/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
+        --expert-profile /data/packs/iq3_xxs/expert-profile.bin
+        --expert-cache auto --prefill auto
+        --spec 4 --spec-min-p 0.78
+        --mtp /data/mtp/rt --mtp-window 4096 --mtp-hnorm stream
+        --mtp-draft-vocab /data/draft_vocab_fr.bin
+        --max-context 262144 --kv int8 --kv-resident 32768
+        --ple-io mmap --aux-cpus auto --host-core last
+        --layer-split 24 --trim-stage-weights --pcie-frac 0
+        --gpu 2,3 --vram-reserve-mib 384 --vram-reserve-later-mib 448
+        --prompt-cache 64 --prompt-cache-every 1024
+        --conversation-cache-mib 30720 --conversation-cache-slots 30
+        --conversation-cache-min-tokens 8192 --conversation-cache-park-gain 16384
+        --pipeline-windows 2 --prefill-pipe 1 --pool-workers 16 --vision"
+  cmdStop: docker stop zz-flash-dev
+```
+
 ---
 
 ## Credits and license
