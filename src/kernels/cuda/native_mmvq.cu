@@ -1902,10 +1902,11 @@ void launch_slots(const S& slots, int count, int n_in, int n_out, cudaStream_t s
 struct IlIQ4XS {
     using F = IQ4XSTraits;
     static constexpr bool PM = true;
-    static constexpr bool SHARE_ROWS = false;
-    template <int NC, class X>
-    __device__ static void apply(const F::W& r, const X& x, int kby, int iqs, float (&out)[NC]) {
-        const int b = kby + iqs / 4;
+    static constexpr bool SHARE_ROWS = true;
+    template <int NC, int R, class X>
+    __device__ static void apply_rows(const F::Block* __restrict__ w, int row0, int n_out, int bpr, int kbx, int kqs,
+                                      const X& x, float (&acc_v)[R][NC]) {
+        const int b = kbx * F::KBY + kqs / 4;
         int u0[4][NC], u1[4][NC];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -1915,16 +1916,21 @@ struct IlIQ4XS {
         float d8[NC];
         x.scales(b, d8);
 #pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            int sumi = 0;
+        for (int ri = 0; ri < R; ++ri) {
+            const int row = min(row0 + ri, n_out - 1);
+            const F::W r = F::load(w + std::size_t(row) * bpr + kbx, kqs);
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                sumi = STRATA_DP4A(r.v[j].x, u0[j][c], sumi);
-                sumi = STRATA_DP4A(r.v[j].y, u1[j][c], sumi);
+            for (int c = 0; c < NC; ++c) {
+                int sumi = 0;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    sumi = STRATA_DP4A(r.v[j].x, u0[j][c], sumi);
+                    sumi = STRATA_DP4A(r.v[j].y, u1[j][c], sumi);
+                }
+                sumi *= r.ls - 32;
+                const float d = r.dw * d8[c];
+                acc_v[ri][c] += d * sumi;
             }
-            sumi *= r.ls - 32;
-            const float d = r.dw * d8[c];
-            out[c] = d * sumi;
         }
     }
 };
@@ -1979,24 +1985,52 @@ struct IlQ4K {
 struct IlQ5K {
     using F = Q5KTraits;
     static constexpr bool PM = false;
-    static constexpr bool SHARE_ROWS = false;
-    template <int NC, class X>
-    __device__ static void apply(const F::W& r, const X& x, int kby, int iqs, float (&out)[NC]) {
+    static constexpr bool SHARE_ROWS = true;
+    template <int NC, int R, class X>
+    __device__ static void apply_rows(const F::Block* __restrict__ w, int row0, int n_out, int bpr, int kbx, int kqs,
+                                      const X& x, float (&acc_v)[R][NC]) {
+        const int kby = kbx * F::KBY;
+        const int bq8_offset = 2 * ((kqs / 2) / 4);
         int u[4][NC];
         float d8[2][NC];
+        int dot2[2][NC];
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            const int b = kby + r.bq8_offset + i;
-            x.u(b, (iqs / 2) % 4, u[2 * i]);
-            x.u(b, (iqs / 2) % 4 + 4, u[2 * i + 1]);
+            const int b = kby + bq8_offset + i;
+            x.u(b, (kqs / 2) % 4, u[2 * i]);
+            x.u(b, (kqs / 2) % 4 + 4, u[2 * i + 1]);
             x.scales(b, d8[i]);
-        }
-        const uint8_t* sc = reinterpret_cast<const uint8_t*>(r.aux);
 #pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            const int uc[4] = {u[0][c], u[1][c], u[2][c], u[3][c]};
-            const float dc[2] = {d8[0][c], d8[1][c]};
-            out[c] = q5_q8_dot_impl(r.vl, r.vh, uc, sc, sc + 2, r.dm, dc);
+            for (int c = 0; c < NC; ++c)
+                dot2[i][c] = STRATA_DP4A(0x01010101, u[2 * i][c], STRATA_DP4A(0x01010101, u[2 * i + 1][c], 0));
+        }
+#pragma unroll
+        for (int ri = 0; ri < R; ++ri) {
+            const int row = min(row0 + ri, n_out - 1);
+            const F::W r = F::load(w + std::size_t(row) * bpr + kbx, kqs);
+            int v0[2], v1[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int vl0i = (r.vl[0] >> (4 * i)) & 0x0f0f0f0f;
+                const int vl1i = (r.vl[1] >> (4 * i)) & 0x0f0f0f0f;
+                const int vh0i = ((r.vh[0] >> i) << 4) & 0x10101010;
+                const int vh1i = ((r.vh[1] >> i) << 4) & 0x10101010;
+                v0[i] = vl0i | vh0i;
+                v1[i] = vl1i | vh1i;
+            }
+            const uint8_t* sc = reinterpret_cast<const uint8_t*>(r.aux);
+            const float2 dm5f = __half22float2(r.dm);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const int dot1 = STRATA_DP4A(v0[i], u[2 * i][c], STRATA_DP4A(v1[i], u[2 * i + 1][c], 0));
+                    sumf_d += d8[i][c] * (dot1 * sc[i]);
+                    sumf_m += d8[i][c] * (dot2[i][c] * sc[2 + i]);
+                }
+                acc_v[ri][c] += dm5f.x * sumf_d - dm5f.y * sumf_m;
+            }
         }
     }
 };
@@ -3473,6 +3507,15 @@ constexpr IlRows kIlRows_70_u1[] = {
     {13, {{0, 2, 2, 0, 0}, {0, 1, 0, 0, 0}, {0, 2, 2, 2, 2}}},   // Q5_K (head n_out>=32768 handled below: T=2->2, T=4/5->4)
     {14, {{0, 0, 1, 4, 4}, {0, 1, 1, 1, 1}, {0, 2, 2, 1, 2}}},   // Q6_K
 };
+// Phase 21C (STRATA_IL_P21C=1): Volta (sm_70) with IlQ5K/IlIQ4XS SHARE_ROWS=true + new IlIQ3S (type 21),
+// measured via mmvq_il_parity --bench --emit-table on V100-PCIE-16GB.
+constexpr IlRows kIlRows_70_p21c[] = {
+    {23, {{0, 2, 0, 4, 2}, {0, 2, 2, 4, 2}, {2, 2, 2, 4, 2}}},   // IQ4_XS (SHARE_ROWS=true)
+    {12, {{0, 2, 2, 4, 4}, {0, 0, 4, 4, 4}, {0, 2, 2, 2, 2}}},   // Q4_K
+    {13, {{0, 2, 2, 0, 0}, {0, 2, 0, 0, 0}, {0, 2, 2, 2, 2}}},   // Q5_K (head n_out>=32768: T=2->4, T=3->2, T=4->4)
+    {14, {{0, 0, 1, 4, 4}, {0, 1, 1, 1, 1}, {0, 2, 2, 1, 2}}},   // Q6_K
+    {21, {{1, 2, 1, 1, 1}, {2, 4, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // IQ3_S
+};
 // Pascal (sm_60), read off mmvq_il_parity --bench --emit-table on a Tesla P100-PCIE-16GB (three runs, identical
 // tables), the same 3% rule.  Pascal has no dp4a (strata_dp4a: four vmad), so the kernels are compute-bound and more rows a
 // warp (weights and activations reused across rows) win 15-35% on the large shapes.  Bitwise equal to native_mmvq.
@@ -3544,6 +3587,24 @@ constexpr Il1Rows kIl5Rows_70_u1[] = {
     {13, {0, 2, 2, 2, 2}},   // Q5_K (incl. LM head 248320: 1221.8->903.5 us)
     {14, {0, 0, 2, 4, 4}},   // Q6_K
 };
+constexpr Il1Rows kIl1Rows_70_p21c[] = {
+    {23, {0, 1, 4, 2, 2}},   // IQ4_XS
+    {12, {0, 0, 1, 1, 1}},   // Q4_K
+    {13, {0, 0, 1, 2, 1}},   // Q5_K (LM head 248320 -> 1: 585.3->515.1 us)
+    {14, {0, 0, 1, 1, 1}},   // Q6_K
+    {21, {1, 2, 2, 2, 2}},   // IQ3_S
+};
+constexpr Il1Rows kIl5Rows_70_p21c[] = {
+    {23, {0, 4, 4, 4, 4}},   // IQ4_XS
+    {12, {0, 0, 2, 4, 4}},   // Q4_K
+    {13, {0, 2, 2, 2, 2}},   // Q5_K (head n_out>=32768 -> 4: 1220.7->884.6 us)
+    {14, {0, 0, 0, 4, 4}},   // Q6_K
+    {21, {2, 4, 2, 2, 2}},   // IQ3_S
+};
+bool il_p21c_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_IL_P21C"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
+}
 bool il_t5_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_IL_T5"); return v != nullptr && std::atoi(v) != 0; }();
     return on;
@@ -3611,6 +3672,11 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
     if (ncols == 1) {   // 143-dense: one column (the plain q8_1 blocks, no interleaved copy); STRATA_MMVQ_IL_T1=0 turns it off
         if (!il_t1_on()) return 0;
         if (cc == 70 && il_u1_on()) {
+            if (il_p21c_on()) {
+                for (const Il1Rows& r : kIl1Rows_70_p21c)
+                    if (r.type == type) return r.r[cls];
+                return 0;
+            }
             for (const Il1Rows& r : kIl1Rows_70_u1)
                 if (r.type == type) return r.r[cls];
             return 0;
@@ -3624,6 +3690,23 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
     if (type == 11 && !il_q3k_on()) return 0;   // STRATA_MMVQ_IL_Q3K=0: Q3_K keeps native_mmvq's kernels
     const int nc_idx = (ncols == 5 ? 4 : ncols) - 2;
     if (cc == 70 && il_u1_on()) {
+        if (il_p21c_on()) {
+            if (ncols == 5) {
+                if (type == 13 && n_out >= 32768) return 4;
+                for (const Il1Rows& r : kIl5Rows_70_p21c)
+                    if (r.type == type) return r.r[cls];
+                return 0;
+            }
+            if (type == 13 && n_out >= 32768) {
+                if (ncols == 2) return 4;
+                if (ncols == 3) return 2;
+                if (ncols == 4) return 4;
+                return 0;
+            }
+            for (const IlRows& r : kIlRows_70_p21c)
+                if (r.type == type) return r.r[nc_idx][cls];
+            return 0;
+        }
         if (ncols == 5) {
             for (const Il1Rows& r : kIl5Rows_70_u1)
                 if (r.type == type) return r.r[cls];
@@ -3697,7 +3780,7 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     const int max_nc = il_t5_on() ? 5 : 4;
     if (ncols < 1 || ncols > max_nc || !g_multi_exact || !il_arch_ok()) return false;
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&
-           (ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 11);
+           (ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 11 || ggml_type == 21);
 }
 
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
@@ -3720,6 +3803,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     case 13: launch_il_rows<IlQ5K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
     case 14: launch_il_rows<IlQ6K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
     case 11: launch_il_rows<IlQ3K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
+    case 21: iq_mmvq_il_iq3s(r, weights, x_il, y, n_in, n_out, ncols, s); break;
     }
     launch_check();
 }

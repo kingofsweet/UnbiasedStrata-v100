@@ -10,12 +10,12 @@
 > - **RAM**: **128 GiB**
 >
 > - Many optimizations are opt-in via `STRATA_*` environment variables and tailored to `sm_70` / 2×16 GiB VRAM / PCIe Gen3 / dual-socket NUMA CPU-split.
-> - See **[docs/V100_FLASH_NEXT_DEV.md](docs/V100_FLASH_NEXT_DEV.md)** for the full `qwen3.8-flash-next-strata-dev` configuration, active flags, and baseline measurements (~155–158 tok/s @ 2K, ~126–130 tok/s @ 85K, 14.85 ms/win neut, 14.78 ms/win @ 85K, 58/58 quality).
+> - See **[docs/V100_FLASH_NEXT_DEV.md](docs/V100_FLASH_NEXT_DEV.md)** for the full `qwen3.8-flash-next-strata-dev` configuration, active flags, and baseline measurements (~159–161 tok/s @ 2K, ~128–133 tok/s @ 85K, 14.61 ms/win, `fresh 18.02 ms`, `spec 10.43 ms`, 58/58 quality).
 > - Branches and commits may change rapidly as experiments progress.
 
 ### Active `qwen3.8-flash-next-strata-dev` Flags & Optimizations
 
-Baseline on **2× V100-PCIE-16GB (`sm_70`, both on NUMA node 1) + 2× Intel Xeon E5-2697 v4 (18C/36T each) + 128 GiB RAM**, Qwen3.8-Flash-Next `IQ3_XXS`: **~155–158 tok/s @ 2K** (peaks 182 tok/s), **~126–130 tok/s @ 85K** (peaks 149 tok/s) (**14.85 ms/win** acceptance-neutralized, **14.78 ms/win @ 85K**, `fresh 18.37 ms`, `spec 10.71 ms`, **58/58 quality gate**).
+Baseline on **2× V100-PCIE-16GB (`sm_70`, both on NUMA node 1) + 2× Intel Xeon E5-2697 v4 (18C/36T each) + 128 GiB RAM**, Qwen3.8-Flash-Next `IQ3_XXS`: **~159–161 tok/s @ 2K** (mean 160.3 tok/s, peaks 190 tok/s), **~128–133 tok/s @ 85K** (mean 130.2 tok/s, peaks 148 tok/s) (**14.61 ms/win**, `fresh 18.02 ms`, `spec 10.43 ms`, **58/58 quality gate**, 0 overlap across 3 alternating pairs).
 
 | Flag / Option | Role | Bit-exact? | Impact / Notes | Scope |
 |---|---|---:|---|---|
@@ -37,11 +37,12 @@ Baseline on **2× V100-PCIE-16GB (`sm_70`, both on NUMA node 1) + 2× Intel Xeon
 | `--ple-io ram` `STRATA_PLE_PRESTAGE=1` `--conversation-cache-mib 20480` | Locks 27 GiB PLE table in RAM (skips 64 `madvise` syscalls/window), pre-gathers PLE before graph launch so `L00` uses `wait_flag_ge_or` (skip on 0-miss); 20 GiB conv cache (~660K tokens) | Bit-exact | −0.28 ms (`ram`) + −0.30 ms (`PRESTAGE` + zero-`madvise`) | RAM / SSD |
 | **Router Chain & SM70 Decode Kernels** | | | | |
 | `STRATA_GPU_ROUTER_FUSE=1` `STRATA_DOORBELL_FENCE2=0` *(+ `route_multi` `STACK:0`)* | Eliminates 64 B local-memory spill in router top-10, fuses top-10 + hybrid plan + early doorbell, drops redundant post-doorbell PCIe fence | Bit-exact | −0.35 to −0.40 ms/win (~−0.58 ms fresh with `WIDE=1`) | Universal / CUDA |
-| `STRATA_MMVF_WIDE=1` | 64-thread 128-bit (`uint4`/`float4`) single-wave BF16 GEMV for router/wide matrices (`n_out >= 256, T >= 2`) | FP32 ~1e-6 vs FP64 | −1.7 to −3.0 µs/layer on 2560×512 router | SM70 V100 |
-| `STRATA_EXP_IQ2XS_FUSE=1` `STRATA_EXP_GUM=1` | Adds fused `native_gu_lanes_kernel<17>` (IQ2_XS, 8 layers on GPU 0) + `DotGM` multi-token decode with zero-carry `nib_sign_pos4` (halves `dp4a` count on non-zero IQ2/IQ3 grids; IQ2_S kept on mode 9) | Bit-exact (`0 differing` vs mode 9) | −6.9 µs/layer `IQ3_S`, −5.5 µs `IQ3_XXS`, −5.5 µs `IQ2_XS`; −0.20 ms/win | SM70 V100 |
+| `STRATA_MMVF_WIDE=1` `STRATA_MMVF_WIDE_T1=1` | 64-thread 128-bit (`uint4`/`float4`) single-wave BF16 GEMV for router/wide matrices (`n_out >= 256, T >= 1`) + fused `w_sgi` aux output (`AUX=true`) | FP32 ~1e-6 vs FP64 | −1.7 to −3.0 µs/layer on 2560×512 router + folds shared scalar gate into router launch | SM70 V100 |
+| `STRATA_SH_OPT=1` | Reuses `hc_sfnx_qfuse` `nat_xq_` inside `shared_expert_multi` (race-free with `sh_fork`), reads router aux scalar gate, applies `sigmoid(g) * shared` inside `combine_hits_select` | Coherent (~1 ULP vs 8-warp `w_sgi`) | −144 launches/window; −0.33 to −0.36 ms/win (−0.66 ms @ 85K combined with `DOWN_GUM` + `WIDE_T1`) | SM70 / CUDA |
+| `STRATA_EXP_IQ2XS_FUSE=1` `STRATA_EXP_GUM=1` `STRATA_EXP_DOWN_GUM=1` | Fused `native_gu_lanes_kernel<17>` (`IQ2_XS`), `DotGM` multi-token decode (`IQ3_S`/`IQ3_XXS`/`IQ2_XS`/`IQ2_S`) + `DotDownGM` multi-token decode (`IQ4_NL`/`Q2_0`) | Bit-exact (`0 differing` vs mode 9) | −6.9 µs/layer `IQ3_S`, −5.5 µs `IQ3_XXS`/`IQ2_XS`; faster `down` VRAM hits | SM70 V100 |
 | `STRATA_SM70_TABLE=1` `STRATA_EXPDEC=1` `STRATA_EXPDEC_DOWN=1` `STRATA_EXPDEC_DR=2` `STRATA_EXP_LANES=1` `STRATA_MOE_FUSE=1` | SM70 tuned grouped MoE gate/up/down kernels and fused SwiGLU/quant | Bit-exact (vs SM70 ref) | Higher HBM2 utilization on Volta | SM70 V100 |
-| `STRATA_B6_MMVQ_ROWS=1` `STRATA_B6_HEAD10=1` `STRATA_B6_IQ4W3=1` `STRATA_QIL=1` `STRATA_IL_U1=1` `STRATA_IL_T5=1` | Interleaved `q8_1` MMVQ (`IlQ6K`/`IlQ4K` `apply_rows`, `B6X<Q6K>`, Volta `U=1` sequential FP32 acc + `T=1..5` tables, `B6_HEAD10`/`IQ4W3` up to `T=5`, MTP `T=1` IL head) | FP32 reassoc (~1 ULP; `U1=0` bit-exact) | Q5_K head `T=1` 586→512 µs, `T=4` 940→765 µs, `T=5` 1222→904 µs; −0.78 ms/win combined with `vram368` + `EXACT1` | SM70 V100 |
-| `STRATA_GDN_SPLIT=1` `STRATA_SIDE_MIXER=2` `STRATA_QSA_ROWS=1` `STRATA_SELECT_SIMT=1` `STRATA_TOPK_SPLIT=1` `STRATA_ATTN_DAILY=1` `STRATA_GR_DOWN_TG=1` `STRATA_DEQUANT_WIDE=1` | Split GDN recurrence, side-stream mixer overlap, SIMT/split QSA attention & top-k | Bit-exact | Smooths attention/GDN critical path | SM70 / CUDA |
+| `STRATA_B6_MMVQ_ROWS=1` `STRATA_B6_HEAD10=1` `STRATA_B6_IQ4W3=1` `STRATA_QIL=1` `STRATA_IL_U1=1` `STRATA_IL_T5=1` `STRATA_IL_P21C=1` | Interleaved `q8_1` MMVQ (`IlQ6K`/`IlQ4K`/`IlQ5K`/`IlIQ4XS` `apply_rows` row-sharing, new `IlIQ3S`, Volta `U=1` + `T=1..5` tables incl. `Q5_K` head `T=2/3/4/5`) | FP32 reassoc (~1 ULP; `U1=0` 585/585 0-bit exact) | `IlIQ3S` −45..49%; Q5_K head `T=3` 761→697 µs, `T=5` 1221→885 µs | SM70 V100 |
+| `STRATA_GDN_SPLIT=1` `STRATA_SIDE_MIXER=2` `STRATA_QSA_ROWS=0` `STRATA_SCORES_HALVE=1` `STRATA_SELECT_SIMT=1` `STRATA_TOPK_SPLIT=1` `STRATA_ATTN_DAILY=1` `STRATA_GR_DOWN_TG=1` `STRATA_DEQUANT_WIDE=1` | Split GDN recurrence, side-stream mixer overlap, bit-exact warp-halving QSA scorer (`SCORES_HALVE=1`), SIMT/split QSA attention & top-k | Bit-exact | `SCORES_HALVE=1`: −0.10 ms/win (−0.13 ms @ 85K) vs `QSA_ROWS=1` | SM70 / CUDA |
 | `STRATA_ROUTE_TAIL_SKIP=0` `STRATA_SPLIT_MTP_BATCH=1` `STRATA_PREFILL_CPU_SHARE=auto` | Exact routing (no tail skip), split MTP batch, auto CPU share on prefill | Exact | Preserves full quality + faster prefill | Universal |
 
 > *Note: `STRATA_ROUTER_FUSE=1` and `STRATA_SHARED_FUSE_N1=1` are kept in the env block for compatibility but are currently superseded when `STRATA_GPU_PLAN=1` is active (and `STRATA_MMVF_ROWS` is off on V100).*
@@ -84,7 +85,8 @@ qwen3.8-flash-next-strata-dev:
     -e STRATA_QIL=1
     -e STRATA_B6_MMVQ_ROWS=1
     -e STRATA_SIDE_MIXER=2
-    -e STRATA_QSA_ROWS=1
+    -e STRATA_QSA_ROWS=0
+    -e STRATA_SCORES_HALVE=1
     -e STRATA_SELECT_SIMT=1
     -e STRATA_TOPK_SPLIT=1
     -e STRATA_EXP_LANES=1
@@ -118,6 +120,10 @@ qwen3.8-flash-next-strata-dev:
     -e STRATA_IL_U1=1
     -e STRATA_IL_T5=1
     -e STRATA_CPU_IQ_ALL_EXACT1=1
+    -e STRATA_EXP_DOWN_GUM=1
+    -e STRATA_MMVF_WIDE_T1=1
+    -e STRATA_SH_OPT=1
+    -e STRATA_IL_P21C=1
     --entrypoint sh
     unbiased-strata:latest
     -c "exec /b/unbiased-strata --engine /b/strata

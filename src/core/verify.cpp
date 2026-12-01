@@ -160,6 +160,9 @@ inline bool g_lfuse_pair() { static const bool on = [] { const char* v = std::ge
 // C1 (spec-c1, opt-in, default OFF): lets the shared-expert lfuse chain take a window at n_tok == 1; 2..8 keep the path as today
 inline bool g_shared_fuse_n1() { static const bool on = [] { const char* v = std::getenv("STRATA_SHARED_FUSE_N1"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 inline bool g_qdedup() { static const bool on = [] { const char* v = std::getenv("STRATA_VERIFY_QDEDUP"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
+// Phase 21B (STRATA_SH_OPT=1): reuse hc_sfnx's nat_xq_ inside shared_expert_multi (even with sh_fork), fold
+// ffn_gate_inp_shexp into the router GEMV (wide aux), and apply sigmoid(sh_g_) * shared inside hits_select combine.
+inline bool g_sh_opt() { static const bool on = [] { const char* v = std::getenv("STRATA_SH_OPT"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 // S26 STRATA_QFUSE=1: activation q8_1 images written by their producers (the GDN output norm) - the same bytes
 // fork F4 (Eddoursul): 2-4 token dense projections read an interleaved copy of the q8_1 activations (bitwise the same
 // outputs); STRATA_MMVQ_IL=0 keeps native_mmvq's multi-column kernels
@@ -1576,6 +1579,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                shared_expert_native_bf16_enabled();
     };
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
+    bool sg_select_gated_[2] = {false, false};   // Phase 21B (STRATA_SH_OPT=1): hits_select combine applies the shared gate
     if (!batch_rec_) groups_[T] = G;
     la_forked_ = false;   // v100opt laovl: this window has not forked the prediction branch yet; the end
                          // join runs only if a la_predict_layer actually forked it (the sh_fork pattern).
@@ -2440,7 +2444,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef* w_router = v.get("ffn_gate_inp.weight");
         // S26 STRATA_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
-        const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+        // Phase 21B (STRATA_SH_OPT=1): same aux gate + combine fusion on the hybrid STRATA_GPU_PLAN=1 path.
+        const bool sh_opt_defer = g_sh_opt() && gpu_plan_ && moe_fuse_on() && !prof_on_ && !remote_opt_ && !ar_on() &&
+                                  dec_batch && n >= 1 && n <= 8 && native_moe_combine_enabled() &&
+                                  shared_expert_native_bf16_enabled() &&
+                                  native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N,
+                                                                    bo_ + tb * N, N, K, n);
+        const WeightRef* w_sgi = ((lfuse_on(n) && g_lfuse_gate()) || sh_opt_defer) ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
         bool sg_ready = false;
         // C2+C3 (spec-c2c3, opt-in STRATA_ROUTER_FUSE=1, default OFF): one kernel for the window's top-10 + residency
         // plan + doorbell (see native_router.cu).  OFF or when any path would read ids_/w_ between the router and the
@@ -2605,7 +2615,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
             // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and
             // native_quantize_q8_1 write the same bytes)
+            // Phase 21B (STRATA_SH_OPT=1): when hc_sfnx_qfuse already wrote nat_xq_ before ev_fork_, sh_cs_ can read
+            // it directly without racing and skip 48 redundant native_quantize_q8_1 launches per window.
             qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native;
+            const bool sh_q8_ready = qdedup || (g_sh_opt() && q8_ffn && strata::kernels::cpu::expert_layout().native);
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             if (!shared_expert_native_bf16_enabled()) {
                 if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_stream);   // contiguous rows
@@ -2614,9 +2627,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             try {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff_shexp,
                                     sh_up_ + (size_t) tb * g.n_ff_shexp, sh_g_ + tb, shared_ + tb * N, N, g.n_ff_shexp, sh_stream,
-                                    qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
+                                    sh_q8_ready ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
                                     (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0));
-                sg_gated_[grp] = sg_ready;
+                sg_gated_[grp] = sg_ready && !sh_opt_defer;
+                sg_select_gated_[grp] = sg_ready && sh_opt_defer;
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
                 return false;
@@ -2786,7 +2800,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             try {
                 if (gpu_plan_)
                     native_moe_combine_multi_hits_select(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
-                                                         shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
+                                                         shared_ + tb * N, bo_ + tb * N, N, K, n, cs,
+                                                         sg_select_gated_[grp] ? (sh_g_ + tb) : nullptr);
                 else
                     native_moe_combine_multi_hits_added(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
                                                         shared_ + tb * N, bo_ + tb * N, N, K, n, cs);

@@ -68,6 +68,12 @@ const Case CASES[] = {
     {"Q3_K 2560x640", 11, 2560, 640, 256, 110, {108, -1}},
     {"Q3_K 2560x512", 11, 2560, 512, 256, 110, {108, -1}},
     {"Q3_K 2560x2051 odd", 11, 2560, 2051, 256, 110, {108, -1}},
+    {"IQ3_S 2560x12288", 21, 2560, 12288, 256, 110, {0, -1}},
+    {"IQ3_S 2560x6144", 21, 2560, 6144, 256, 110, {0, -1}},
+    {"IQ3_S 6144x2560", 21, 6144, 2560, 256, 110, {0, -1}},
+    {"IQ3_S 2560x640", 21, 2560, 640, 256, 110, {0, -1}},
+    {"IQ3_S 2560x512", 21, 2560, 512, 256, 110, {0, -1}},
+    {"IQ3_S 2560x2051 odd", 21, 2560, 2051, 256, 110, {0, -1}},
 };
 
 uint16_t sane_half(std::mt19937& rng) {
@@ -195,8 +201,8 @@ int run_case(const Case& c, bool bench, cudaStream_t s) {
 // A cell with several measured shapes takes the worst (smallest) gain of the best choice, as the shipped table does for
 // two cards; a class with no measured shape prints the value of its neighbour below it (or 0).
 void emit_table() {
-    const int types[] = {23, 12, 13, 14, 11};
-    const char* names[] = {"IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q3_K"};
+    const int types[] = {23, 12, 13, 14, 11, 21};
+    const char* names[] = {"IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q3_K", "IQ3_S"};
     std::printf("// measured on this card by mmvq_il_parity --bench --emit-table\n");
     // per cell: the rows count whose WORST ratio to native_mmvq over the cell's measured shapes is the best, taken only
     // when that worst ratio is under 0.97 (else 0); a class with no measured shape takes its lower neighbour's value
@@ -220,7 +226,7 @@ void emit_table() {
         if (!any) return prev;
         return best_worst < 0.97 ? best : 0;
     };
-    for (int ti = 0; ti < 5; ++ti) {
+    for (int ti = 0; ti < 6; ++ti) {
         std::printf("    {%d, {", types[ti]);
         for (int nc = 2; nc <= 4; ++nc) {
             int prev = 0;
@@ -233,12 +239,22 @@ void emit_table() {
         }
         std::printf("}},   // %s\n", names[ti]);
     }
-    std::printf("// one column (kIl1RowsShared):\n");
-    for (int ti = 0; ti < 5; ++ti) {
+    std::printf("// one column (kIl1Rows):\n");
+    for (int ti = 0; ti < 6; ++ti) {
         std::printf("    {%d, {", types[ti]);
         int prev = 0;
         for (int cls = 0; cls < 5; ++cls) {
             prev = pick_cell(types[ti], 1, cls, prev);
+            std::printf("%d%s", prev, cls < 4 ? ", " : "");
+        }
+        std::printf("}},   // %s\n", names[ti]);
+    }
+    std::printf("// five columns (kIl5Rows):\n");
+    for (int ti = 0; ti < 6; ++ti) {
+        std::printf("    {%d, {", types[ti]);
+        int prev = 0;
+        for (int cls = 0; cls < 5; ++cls) {
+            prev = pick_cell(types[ti], 5, cls, prev);
             std::printf("%d%s", prev, cls < 4 ? ", " : "");
         }
         std::printf("}},   // %s\n", names[ti]);

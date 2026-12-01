@@ -270,40 +270,20 @@ int mmvf_block_size(int64_t n_in) {
 // Without STRATA_SHARED_FUSE_N1 the guard below stays `n_tok < 2` exactly as today.
 static inline bool c1_shared_fuse_n1() { static const bool on = [] { const char* v = std::getenv("STRATA_SHARED_FUSE_N1"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 
-bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
-                                   int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
-                                   int64_t ldy_aux, void* stream) {
-    static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
-    // exactly the conditions under which both calls would take the rows / multi kernels at the same block size
-    if (!rows || n_out < 64 || n_tok < (c1_shared_fuse_n1() ? 1 : 2) || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || x == nullptr ||
-        w == nullptr || y == nullptr || w_aux == nullptr || y_aux == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
-        return false;
-    const cudaStream_t st = (cudaStream_t) stream;
-    const int ni = (int) n_in, no = (int) n_out;
-    switch (mmvf_block_size(n_in)) {
-        case 32: launch_rows<32>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        case 64: launch_rows<64>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        case 96: launch_rows<96>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        case 128: launch_rows<128>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        case 160: launch_rows<160>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        case 192: launch_rows<192>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        case 224: launch_rows<224>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        default: launch_rows<256>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-    }
-    const cudaError_t result = cudaGetLastError();
-    if (result != cudaSuccess)
-        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi_aux launch: ") + cudaGetErrorString(result));
-    return true;
-}
-
 // STRATA_MMVF_WIDE=1/2 (opt-in, SM70 HBM2 wide-load BF16 GEMV): 64 threads (2 warps) per block, 128-bit uint4/float4
 // coalesced loads (8 BF16 per thread per iter), single-wave on 80 SMs for n_out=512 (RPB=1: 512 blocks, RPB=2: 256).
-template <int NT, int RPB, bool EXACT_T = true>
+// Phase 21B: AUX=true appends 1 extra block for w_aux (ffn_gate_inp_shexp), and STRATA_MMVF_WIDE_T1=1 enables T=1 too.
+template <int NT, int RPB, bool EXACT_T = true, bool AUX = false>
 __launch_bounds__(64)
 __global__ void bf16_f32_mmvf_wide_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
-                                          float* __restrict__ y, int64_t ldy, int n_in, int n_out, int n_tok) {
+                                          float* __restrict__ y, int64_t ldy, int n_in, int n_out, int n_tok,
+                                          const uint16_t* __restrict__ w_aux = nullptr, float* __restrict__ y_aux = nullptr,
+                                          int64_t ldy_aux = 0) {
     const int t = threadIdx.x;
-    const int o0 = blockIdx.x * RPB;
+    int o0 = blockIdx.x * RPB;
+    if constexpr (AUX) {
+        if (blockIdx.x == gridDim.x - 1) { w = w_aux; y = y_aux; ldy = ldy_aux; n_out = 1; o0 = 0; }
+    }
     const int n8 = n_in >> 3;
     float acc[RPB][NT];
 #pragma unroll
@@ -369,38 +349,81 @@ __global__ void bf16_f32_mmvf_wide_kernel(const float* __restrict__ x, int64_t l
     }
 }
 
-template <int RPB>
+template <int RPB, bool AUX = false>
 void launch_wide(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_in, int n_out, int n_tok,
-                 cudaStream_t st) {
-    const unsigned nb = (unsigned) ((n_out + RPB - 1) / RPB);
+                 cudaStream_t st, const uint16_t* w_aux = nullptr, float* y_aux = nullptr, int64_t ldy_aux = 0) {
+    const unsigned nb = (unsigned) ((n_out + RPB - 1) / RPB) + (AUX ? 1u : 0u);
     switch (n_tok) {
-        case 1: bf16_f32_mmvf_wide_kernel<1, RPB, true><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
-        case 2: bf16_f32_mmvf_wide_kernel<2, RPB, true><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
-        case 3: bf16_f32_mmvf_wide_kernel<3, RPB, true><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
-        case 4: bf16_f32_mmvf_wide_kernel<4, RPB, true><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
-        case 5: bf16_f32_mmvf_wide_kernel<5, RPB, true><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
-        case 6: bf16_f32_mmvf_wide_kernel<6, RPB, true><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
-        default: bf16_f32_mmvf_wide_kernel<8, RPB, false><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok); break;
+        case 1: bf16_f32_mmvf_wide_kernel<1, RPB, true, AUX><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); break;
+        case 2: bf16_f32_mmvf_wide_kernel<2, RPB, true, AUX><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); break;
+        case 3: bf16_f32_mmvf_wide_kernel<3, RPB, true, AUX><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); break;
+        case 4: bf16_f32_mmvf_wide_kernel<4, RPB, true, AUX><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); break;
+        case 5: bf16_f32_mmvf_wide_kernel<5, RPB, true, AUX><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); break;
+        case 6: bf16_f32_mmvf_wide_kernel<6, RPB, true, AUX><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); break;
+        default: bf16_f32_mmvf_wide_kernel<8, RPB, false, AUX><<<nb, 64, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); break;
     }
+}
+
+bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                                   int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
+                                   int64_t ldy_aux, void* stream) {
+    static const int wide = [] { const char* v = std::getenv("STRATA_MMVF_WIDE"); return v ? std::atoi(v) : 0; }();
+    static const bool wide_t1 = [] { const char* v = std::getenv("STRATA_MMVF_WIDE_T1"); return v != nullptr && std::atoi(v) != 0; }();
+    if (wide > 0 && n_out >= 256 && n_tok >= (wide_t1 ? 1 : 2) && n_tok <= 8 && n_in > 0 && (n_in & 7) == 0 && (ldx & 3) == 0 &&
+        x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr && y_aux != nullptr &&
+        (reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(w_aux) & 15u) == 0) {
+        const cudaStream_t st = (cudaStream_t) stream;
+        if (wide >= 2) launch_wide<2, true>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st, w_aux, y_aux, ldy_aux);
+        else launch_wide<1, true>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st, w_aux, y_aux, ldy_aux);
+        const cudaError_t result = cudaGetLastError();
+        if (result != cudaSuccess)
+            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_wide_aux launch: ") + cudaGetErrorString(result));
+        return true;
+    }
+    static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
+    // exactly the conditions under which both calls would take the rows / multi kernels at the same block size
+    if (!rows || n_out < 64 || n_tok < (c1_shared_fuse_n1() ? 1 : 2) || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || x == nullptr ||
+        w == nullptr || y == nullptr || w_aux == nullptr || y_aux == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
+        return false;
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int ni = (int) n_in, no = (int) n_out;
+    switch (mmvf_block_size(n_in)) {
+        case 32: launch_rows<32>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
+        case 64: launch_rows<64>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
+        case 96: launch_rows<96>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
+        case 128: launch_rows<128>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
+        case 160: launch_rows<160>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
+        case 192: launch_rows<192>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
+        case 224: launch_rows<224>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
+        default: launch_rows<256>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
+    }
+    const cudaError_t result = cudaGetLastError();
+    if (result != cudaSuccess)
+        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi_aux launch: ") + cudaGetErrorString(result));
+    return true;
 }
 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
-    if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
-    if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
-        w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
-        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, aligned pointers");
-    const cudaStream_t st = (cudaStream_t) stream;
     static const int wide = [] { const char* v = std::getenv("STRATA_MMVF_WIDE"); return v ? std::atoi(v) : 0; }();
-    if (wide > 0 && n_out >= 256 && n_tok >= 2 && (n_in & 7) == 0 && (ldx & 3) == 0 &&
+    static const bool wide_t1 = [] { const char* v = std::getenv("STRATA_MMVF_WIDE_T1"); return v != nullptr && std::atoi(v) != 0; }();
+    if (wide > 0 && n_out >= 256 && n_tok >= (wide_t1 ? 1 : 2) && n_tok <= 8 && n_in > 0 && (n_in & 7) == 0 && (ldx & 3) == 0 &&
+        x != nullptr && w != nullptr && y != nullptr &&
         (reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0) {
-        if (wide >= 2) launch_wide<2>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st);
-        else launch_wide<1>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st);
+        const cudaStream_t st = (cudaStream_t) stream;
+        if (wide >= 2) launch_wide<2, false>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st);
+        else launch_wide<1, false>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st);
         const cudaError_t result = cudaGetLastError();
         if (result != cudaSuccess)
             throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_wide launch: ") + cudaGetErrorString(result));
         return;
     }
+    if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
+    if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
+        w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
+        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, aligned pointers");
+    const cudaStream_t st = (cudaStream_t) stream;
     static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
     if (rows && n_out >= 64) {
         const int ni = (int) n_in, no = (int) n_out;

@@ -25,9 +25,10 @@ void native_moe_combine_multi_hits_added(const float* parts, const float* hits, 
                                          int n_tok, void* stream);
 /// v100opt STRATA_GPU_PLAN=1: bitwise identical to hits_added when hit rows of parts are zero,
 /// selecting hits4 for hit rows without reading parts4 (paired with copy_miss_rows_from_mapped_unless).
+/// Phase 21B: optional shared_gate[t] applies sigmoid(shared_gate[t]) * shared[t] inline (bitwise launch_sigmoid_scale_rows).
 void native_moe_combine_multi_hits_select(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
                                           const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
-                                          int n_tok, void* stream);
+                                          int n_tok, void* stream, const float* shared_gate = nullptr);
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream);
 /// STRATA_VERIFY_RESIDENT: the same, reading every part as `0.0f + hit[i]` - bitwise what a zeroed part row plus
