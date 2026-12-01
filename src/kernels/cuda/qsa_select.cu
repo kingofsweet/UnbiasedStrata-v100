@@ -2280,6 +2280,338 @@ bool qsa_block_topk_split(const float* scores, const int32_t* steps, int64_t nq,
     topk_split_emit_kernel<<<grid, SP_T, 0, s>>>(scores, steps, max_blocks, cap, ids);
     return true;
 }
+
+// ---- Phase 22A (STRATA_TOPK_SPLIT2=1): 11+11+10-bit split top-k with zero cudaMemsetAsync and 22-bit fast-path
+// skip of pass 2 (95%+ of calls resolve uniquely in 22 bits -> 4 active launches instead of 7; 100% bit-exact).
+__device__ int g_sp2_hist0[SP_MAXQ][2048];
+__device__ int g_sp2_hist1[SP_MAXQ][2048];
+__device__ int g_sp2_hist2[SP_MAXQ][1024];
+__device__ int g_sp2_need_slow[SP_MAXQ];
+
+template <int NBINS>
+__device__ void sp2_digit(const int* __restrict__ h, int width, int above, int& digit, int& above_out, int& bucket_out) {
+    constexpr int PER = NBINS / SP_T;
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    __shared__ int s_w[SP_W];
+    __shared__ int s_res[3];
+    const int b_hi = (NBINS - 1) - t * PER;
+    int loc = 0;
+#pragma unroll
+    for (int i = 0; i < PER; ++i) loc += h[b_hi - i];
+    int e = loc;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, e, o);
+        if (lane >= o) e += y;
+    }
+    if (lane == 31) s_w[w] = e;
+    __syncthreads();
+    int add = 0;
+    for (int i = 0; i < w; ++i) add += s_w[i];
+    const int end_sum = e + add;
+    const int start_sum = end_sum - loc;
+    if (t == 0) { s_res[0] = 0; s_res[1] = above + end_sum - h[0]; s_res[2] = h[0]; }
+    __syncthreads();
+    if (above + start_sum < width && above + end_sum >= width) {
+        int cum = above + start_sum;
+#pragma unroll
+        for (int i = 0; i < PER; ++i) {
+            const int bin = b_hi - i;
+            const int hv = h[bin];
+            if (cum + hv >= width) {
+                s_res[0] = bin;
+                s_res[1] = cum;
+                s_res[2] = hv;
+                break;
+            }
+            cum += hv;
+        }
+    }
+    __syncthreads();
+    digit = s_res[0];
+    above_out = s_res[1];
+    bucket_out = s_res[2];
+    __syncthreads();
+}
+
+__global__ void __launch_bounds__(SP_T) topk_split2_hist0_kernel(const float* __restrict__ scores,
+                                                                 const int32_t* __restrict__ steps, int64_t max_blocks) {
+    __shared__ int hist[2048];
+    const int q = blockIdx.y, t = threadIdx.x;
+    const int32_t* st = steps + (int64_t) q * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    if (n_kv <= width) return;
+    if (blockIdx.x == 0) {
+        for (int i = t; i < 2048; i += SP_T) g_sp2_hist1[q][i] = 0;
+        for (int i = t; i < 1024; i += SP_T) g_sp2_hist2[q][i] = 0;
+        if (t == 0) { g_sp_state[0][q][0] = 0; g_sp_state[0][q][1] = 0; }
+    }
+    const int64_t nb = n_bid + 1, b0 = (int64_t) blockIdx.x * SP_CH;
+    if (b0 >= nb) return;
+    for (int i = t; i < 2048; i += SP_T) hist[i] = 0;
+    __syncthreads();
+    const float* sc = scores + (int64_t) q * max_blocks;
+    const int64_t b1 = b0 + SP_CH < nb ? b0 + SP_CH : nb;
+    for (int64_t b = b0 + t; b < b1; b += SP_T) {
+        const int w = b < n_bid ? R : (int) (n_kv - n_bid * R);
+        if (w == 0) continue;
+        const uint32_t k = order_key(sc[b]);
+        atomicAdd(&hist[(k >> 21) & 2047u], w);
+    }
+    __syncthreads();
+    for (int i = t; i < 2048; i += SP_T) {
+        const int s = hist[i];
+        if (s) atomicAdd(&g_sp2_hist0[q][i], s);
+    }
+}
+
+__global__ void __launch_bounds__(SP_T) topk_split2_hist1_kernel(const float* __restrict__ scores,
+                                                                 const int32_t* __restrict__ steps, int64_t max_blocks) {
+    __shared__ int hist[2048];
+    const int q = blockIdx.y, t = threadIdx.x;
+    const int32_t* st = steps + (int64_t) q * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    if (n_kv <= width) return;
+    int d0, ab1, bk0;
+    sp2_digit<2048>(g_sp2_hist0[q], (int) width, 0, d0, ab1, bk0);
+    const uint32_t p11 = (uint32_t) d0 << 21;
+    if (blockIdx.x == 0 && t == 0) { g_sp_state[1][q][0] = (int) p11; g_sp_state[1][q][1] = ab1; }
+    const int64_t nb = n_bid + 1, b0 = (int64_t) blockIdx.x * SP_CH;
+    if (b0 >= nb) return;
+    for (int i = t; i < 2048; i += SP_T) hist[i] = 0;
+    __syncthreads();
+    const float* sc = scores + (int64_t) q * max_blocks;
+    const int64_t b1 = b0 + SP_CH < nb ? b0 + SP_CH : nb;
+    for (int64_t b = b0 + t; b < b1; b += SP_T) {
+        const int w = b < n_bid ? R : (int) (n_kv - n_bid * R);
+        if (w == 0) continue;
+        const uint32_t k = order_key(sc[b]);
+        if ((k & 0xffe00000u) == p11) atomicAdd(&hist[(k >> 10) & 2047u], w);
+    }
+    __syncthreads();
+    for (int i = t; i < 2048; i += SP_T) {
+        const int s = hist[i];
+        if (s) atomicAdd(&g_sp2_hist1[q][i], s);
+    }
+}
+
+__global__ void __launch_bounds__(SP_T) topk_split2_p2_or_cnt_kernel(const float* __restrict__ scores,
+                                                                     const int32_t* __restrict__ steps, int64_t max_blocks) {
+    __shared__ int hist[1024];
+    __shared__ int s_r[2][SP_W];
+    const int q = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int32_t* st = steps + (int64_t) q * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    if (n_kv <= width) {
+        if (blockIdx.x == 0 && t == 0) g_sp2_need_slow[q] = 0;
+        return;
+    }
+    const uint32_t p11 = (uint32_t) g_sp_state[1][q][0];
+    const int ab1 = g_sp_state[1][q][1];
+    int d1, ab2, bk1;
+    sp2_digit<2048>(g_sp2_hist1[q], (int) width, ab1, d1, ab2, bk1);
+    const uint32_t p22 = p11 | ((uint32_t) d1 << 10);
+    const bool fast = (ab2 + bk1 == (int) width);
+    if (blockIdx.x == 0 && t == 0) {
+        g_sp_state[2][q][0] = (int) p22;
+        g_sp_state[2][q][1] = ab2;
+        g_sp2_need_slow[q] = fast ? 0 : 1;
+        if (fast) {
+            g_sp_state[4][q][0] = (int) p22;
+            g_sp_state[4][q][1] = 0;   // eq_budget = width: every k >= p22 is taken
+        }
+    }
+    const int64_t nb = n_bid + 1, b0 = (int64_t) blockIdx.x * SP_CH;
+    const int64_t b1 = b0 + SP_CH < nb ? b0 + SP_CH : nb;
+    const float* sc = scores + (int64_t) q * max_blocks;
+    if (fast) {
+        int gt = 0, eq = 0;
+        for (int64_t b = b0 + t; b < b1; b += SP_T) {
+            const int w = b < n_bid ? R : (int) (n_kv - n_bid * R);
+            if (w == 0) continue;
+            const uint32_t k = order_key(sc[b]);
+            if (k > p22) gt += w;
+            else if (k == p22) eq += w;
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            gt += __shfl_xor_sync(0xffffffffu, gt, o);
+            eq += __shfl_xor_sync(0xffffffffu, eq, o);
+        }
+        if (lane == 0) { s_r[0][warp] = gt; s_r[1][warp] = eq; }
+        __syncthreads();
+        if (t == 0) {
+            int g2 = 0, e2 = 0;
+            for (int w2 = 0; w2 < SP_W; ++w2) { g2 += s_r[0][w2]; e2 += s_r[1][w2]; }
+            g_sp_cnt[q][blockIdx.x][0] = g2;
+            g_sp_cnt[q][blockIdx.x][1] = e2;
+        }
+        return;
+    }
+    if (b0 >= nb) return;
+    for (int i = t; i < 1024; i += SP_T) hist[i] = 0;
+    __syncthreads();
+    for (int64_t b = b0 + t; b < b1; b += SP_T) {
+        const int w = b < n_bid ? R : (int) (n_kv - n_bid * R);
+        if (w == 0) continue;
+        const uint32_t k = order_key(sc[b]);
+        if ((k & 0xfffffc00u) == p22) atomicAdd(&hist[k & 1023u], w);
+    }
+    __syncthreads();
+    for (int i = t; i < 1024; i += SP_T) {
+        const int s = hist[i];
+        if (s) atomicAdd(&g_sp2_hist2[q][i], s);
+    }
+}
+
+__global__ void __launch_bounds__(SP_T) topk_split2_slow_cnt_kernel(const float* __restrict__ scores,
+                                                                    const int32_t* __restrict__ steps, int64_t max_blocks) {
+    __shared__ int s_r[2][SP_W];
+    const int q = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    if (!g_sp2_need_slow[q]) return;
+    const int32_t* st = steps + (int64_t) q * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    if (n_kv <= width) return;
+    const uint32_t p22 = (uint32_t) g_sp_state[2][q][0];
+    const int ab2 = g_sp_state[2][q][1];
+    int d2, ab3, bk2;
+    sp2_digit<1024>(g_sp2_hist2[q], (int) width, ab2, d2, ab3, bk2);
+    const uint32_t thr = p22 | (uint32_t) d2;
+    if (blockIdx.x == 0 && t == 0) { g_sp_state[4][q][0] = (int) thr; g_sp_state[4][q][1] = ab3; }
+    const int64_t nb = n_bid + 1, b0 = (int64_t) blockIdx.x * SP_CH;
+    const int64_t b1 = b0 + SP_CH < nb ? b0 + SP_CH : nb;
+    const float* sc = scores + (int64_t) q * max_blocks;
+    int gt = 0, eq = 0;
+    for (int64_t b = b0 + t; b < b1; b += SP_T) {
+        const int w = b < n_bid ? R : (int) (n_kv - n_bid * R);
+        if (w == 0) continue;
+        const uint32_t k = order_key(sc[b]);
+        if (k > thr) gt += w;
+        else if (k == thr) eq += w;
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        gt += __shfl_xor_sync(0xffffffffu, gt, o);
+        eq += __shfl_xor_sync(0xffffffffu, eq, o);
+    }
+    if (lane == 0) { s_r[0][warp] = gt; s_r[1][warp] = eq; }
+    __syncthreads();
+    if (t == 0) {
+        int g2 = 0, e2 = 0;
+        for (int w2 = 0; w2 < SP_W; ++w2) { g2 += s_r[0][w2]; e2 += s_r[1][w2]; }
+        g_sp_cnt[q][blockIdx.x][0] = g2;
+        g_sp_cnt[q][blockIdx.x][1] = e2;
+    }
+}
+
+__global__ void __launch_bounds__(SP_T) topk_split2_emit_kernel(const float* __restrict__ scores,
+                                                                const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                                int64_t cap, int32_t* __restrict__ ids) {
+    __shared__ int s_gt[SP_W], s_eq[SP_W];
+    __shared__ int s_sel0, s_eqb0;
+    const int q = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int32_t* st = steps + (int64_t) q * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    int32_t* out = ids + (int64_t) q * cap;
+    const int64_t nb = n_bid + 1, b0 = (int64_t) blockIdx.x * SP_CH;
+    if (n_kv <= width) {
+        const int64_t c0 = b0 * R, c1 = (b0 + SP_CH) * R < n_kv ? (b0 + SP_CH) * R : n_kv;
+        for (int64_t j = c0 + t; j < c1; j += SP_T) out[j] = (int32_t) j;
+        return;
+    }
+    if (blockIdx.x == 0) {
+        for (int i = t; i < 2048; i += SP_T) g_sp2_hist0[q][i] = 0;
+    }
+    if (b0 >= nb) return;
+    const uint32_t thr = (uint32_t) g_sp_state[4][q][0];
+    const int eq_budget = (int) (width - g_sp_state[4][q][1]);
+    if (t == 0) {
+        int sel = 0, eqb = 0;
+        for (int c = 0; c < (int) blockIdx.x; ++c) {
+            const int g2 = g_sp_cnt[q][c][0], e2 = g_sp_cnt[q][c][1];
+            const int take = eq_budget - eqb < 0 ? 0 : (eq_budget - eqb > e2 ? e2 : eq_budget - eqb);
+            sel += g2 + take;
+            eqb += e2;
+        }
+        s_sel0 = sel;
+        s_eqb0 = eqb;
+    }
+    const int64_t b1 = b0 + SP_CH < nb ? b0 + SP_CH : nb;
+    const int64_t per = (SP_CH / 32) / SP_W;
+    const int64_t w0 = b0 + (int64_t) warp * 32 * per, w1 = w0 + 32 * per < b1 ? w0 + 32 * per : b1;
+    const float* sc = scores + (int64_t) q * max_blocks;
+    auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
+    int gt = 0, eq = 0;
+    for (int64_t b = w0 + lane; b < w1; b += 32) {
+        const int w = weight(b);
+        if (w == 0) continue;
+        const uint32_t k = order_key(sc[b]);
+        if (k > thr) gt += w;
+        else if (k == thr) eq += w;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        gt += __shfl_xor_sync(0xffffffffu, gt, o);
+        eq += __shfl_xor_sync(0xffffffffu, eq, o);
+    }
+    if (lane == 0) { s_gt[warp] = gt; s_eq[warp] = eq; }
+    __syncthreads();
+    if (t == 0) {
+        int eb = s_eqb0, sb = s_sel0;
+        for (int w2 = 0; w2 < SP_W; ++w2) {
+            const int g2 = s_gt[w2], e2 = s_eq[w2];
+            const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
+            s_gt[w2] = sb;
+            s_eq[w2] = eb;
+            sb += g2 + take;
+            eb += e2;
+        }
+    }
+    __syncthreads();
+    int run_sel = s_gt[warp], run_eq = s_eq[warp];
+    for (int64_t r0 = w0; r0 < w1; r0 += 32) {
+        const int64_t b = r0 + lane;
+        const int w = b < w1 ? weight(b) : 0;
+        const uint32_t k = w ? order_key(sc[b]) : 0u;
+        const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
+        if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;
+        int pe = my_eq;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, pe, o);
+            if (lane >= o) pe += y;
+        }
+        const int left = eq_budget - (run_eq + pe - my_eq);
+        const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
+        const int my_sel = my_gt + take;
+        int ps = my_sel;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, ps, o);
+            if (lane >= o) ps += y;
+        }
+        int32_t* dst = out + run_sel + ps - my_sel;
+        for (int c = 0; c < my_sel; ++c) dst[c] = (int32_t) (b * R + c);
+        run_eq += __shfl_sync(0xffffffffu, pe, 31);
+        run_sel += __shfl_sync(0xffffffffu, ps, 31);
+    }
+}
+
+bool topk_split2_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_TOPK_SPLIT2"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
+}
+
+bool qsa_block_topk_split2(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                           int32_t* ids, cudaStream_t s) {
+    const int64_t nch = (max_blocks + SP_CH - 1) / SP_CH;
+    if (nq < 1 || nq > SP_MAXQ || nch > SP_MAXCH) return false;
+    const dim3 grid((unsigned) nch, (unsigned) nq);
+    topk_split2_hist0_kernel<<<grid, SP_T, 0, s>>>(scores, steps, max_blocks);
+    topk_split2_hist1_kernel<<<grid, SP_T, 0, s>>>(scores, steps, max_blocks);
+    topk_split2_p2_or_cnt_kernel<<<grid, SP_T, 0, s>>>(scores, steps, max_blocks);
+    topk_split2_slow_cnt_kernel<<<grid, SP_T, 0, s>>>(scores, steps, max_blocks);
+    topk_split2_emit_kernel<<<grid, SP_T, 0, s>>>(scores, steps, max_blocks, cap, ids);
+    return true;
+}
 #endif
 
 #if !defined(__HIPCC__)
@@ -2510,6 +2842,13 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
 #endif
 #if !defined(__HIPCC__)
     // Turing decode (a window's few queries, no block count): the split kernels above; the same ids
+    if (!old && active_blocks <= 0 && max_blocks >= 16384 && s.idx_block == R &&
+        cap >= qsa_selection_width(kTopkMaxCells, s) && topk_split2_on() &&
+        qsa_block_topk_split2(scores, steps, nq, max_blocks, cap, ids, (cudaStream_t) stream)) {
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk (split2): %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
     if (!old && active_blocks <= 0 && max_blocks >= 16384 && s.idx_block == R &&
         cap >= qsa_selection_width(kTopkMaxCells, s) && topk_split_device() &&
         qsa_block_topk_split(scores, steps, nq, max_blocks, cap, ids, (cudaStream_t) stream)) {

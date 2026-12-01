@@ -4571,13 +4571,14 @@ template<int NT> struct DotDownGM<42, NT> {
     }
 };
 
-template<int TD, int LPR, bool GM = false>
+template<int TD, int LPR, bool GM = false, bool FUSE_ACC = false>
 __global__ void __launch_bounds__(256) native_down_lanes_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                 const int32_t* __restrict__ grp_start,
                                                                 const int32_t* __restrict__ n_groups,
                                                                 const int32_t* __restrict__ ent_dst,
                                                                 const block_q8_1* __restrict__ hq, NativeExpertLayout L,
-                                                                float* __restrict__ out) {
+                                                                float* __restrict__ out,
+                                                                const float* __restrict__ router_w = nullptr) {
     using F = Fmt<TD>;
     constexpr int RPW = 32 / LPR, RPP = 8 * RPW;   // rows per warp, rows per block pass
     static_assert(LDS_RB % RPP == 0, "block rows");
@@ -4625,7 +4626,15 @@ __global__ void __launch_bounds__(256) native_down_lanes_kernel(const unsigned l
                     float v = s[j];
 #pragma unroll
                     for (int o = LPR / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-                    if (sub == 0 && act) out[(size_t) ent_dst[c0 + j] * L.n_embd + r] = v;
+                    if (sub == 0 && act) {
+                        if constexpr (FUSE_ACC) {
+                            const int dst = ent_dst[c0 + j];
+                            const int tk = dst / 10;
+                            atomicAdd(out + (size_t) tk * L.n_embd + r, v * __ldg(router_w + dst));
+                        } else {
+                            out[(size_t) ent_dst[c0 + j] * L.n_embd + r] = v;
+                        }
+                    }
                 }
             };
             switch (cn) {
@@ -4754,7 +4763,7 @@ bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& dow
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           int64_t grid_groups) {
+                           int64_t grid_groups, const float* router_w) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
     cudaStream_t s = (cudaStream_t) stream;
@@ -4945,7 +4954,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
         if (exp_lanes_on()) {
-            if (exp_down_gum_on()) {
+            if (router_w != nullptr) {
+                if (exp_down_gum_on()) {
+                    if (L.d_type == 20) native_down_lanes_kernel<20, 8, true, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, router_w);
+                    else native_down_lanes_kernel<42, 4, true, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, router_w);
+                } else {
+                    if (L.d_type == 20) native_down_lanes_kernel<20, 8, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, router_w);
+                    else native_down_lanes_kernel<42, 4, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, router_w);
+                }
+            } else if (exp_down_gum_on()) {
                 if (L.d_type == 20) native_down_lanes_kernel<20, 8, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 else native_down_lanes_kernel<42, 4, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             } else {

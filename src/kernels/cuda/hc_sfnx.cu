@@ -139,7 +139,8 @@ bool hc_sfnx_read(const FusedGrArgs* a, int T, float* scratch, void* stream) {  
     }
     if (q8_ok) {
         h.q8 = (block_q8_1*) a[0].q8_mixed;
-        if (a[0].q8_il != nullptr && T >= 2 && T <= 4) {   // v100opt P13: interleaved copy, same parts as q8_1_il_parts
+        static const int il_max_t = [] { const char* v = std::getenv("STRATA_IL_T5"); return (v != nullptr && std::atoi(v) != 0) ? 5 : 4; }();
+        if (a[0].q8_il != nullptr && T >= 2 && T <= il_max_t) {   // v100opt P13/P22C: interleaved copy, same parts as q8_1_il_parts
             const int cp = strata::kernels::native_q8_1_il_cp(T);
             const std::size_t words = (std::size_t) (N / 32) * 8 * (std::size_t) cp;
             const int* bm = (const int*) a[0].q8_il;
@@ -153,7 +154,9 @@ bool hc_sfnx_read(const FusedGrArgs* a, int T, float* scratch, void* stream) {  
     }
     static const int one_rows = [] { const char* v = std::getenv("STRATA_HC_SFNX_ONE"); return v ? std::atoi(v) : 3; }();
     static const bool det = [] { const char* v = std::getenv("STRATA_HC_SFNX_DET"); return v && v[0] != '0'; }();   // v100opt P14
+    static const bool u4 = [] { const char* v = std::getenv("STRATA_HC_SFNX_U4"); return v != nullptr && std::atoi(v) != 0; }();
     h.det = det;   // v100opt P14
+    h.u4 = u4;
     launch(h, T, (cudaStream_t) stream, T <= one_rows, g_grid[dev], g_split[dev]);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "hc_sfnx_read: %s\n", cudaGetErrorString(e)); std::exit(1); }

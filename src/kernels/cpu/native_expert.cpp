@@ -261,7 +261,12 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
-    if (cpu_avx2_ok() && nt >= mt_min && f.d_type == 20 && iq4nl_mt) {   // #152: the same rule as the gate/up rows
+    static const int down_avx2 = [] { const char* v = std::getenv("STRATA_CPU_DOWN_AVX2"); return v ? std::atoi(v) : 0; }();
+    if (cpu_avx2_ok() && down_avx2 >= 1 && f.d_type == 42 &&
+        q20_256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1)) {
+        return;
+    }
+    if (cpu_avx2_ok() && (nt >= mt_min || (down_avx2 >= 2 && nt >= 1)) && f.d_type == 20 && iq4nl_mt) {   // #152 / P22D
         iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }

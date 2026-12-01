@@ -1086,6 +1086,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         tail_snap_ = b.take<float>(nQ * TS);
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
+        hit_acc_ = b.take<float>(T * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
         staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
@@ -2671,7 +2672,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         // plan v0.3 P6: the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.
         // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
-        auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf) {
+        auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf,
+                           const float* router_w = nullptr) {
             if (lay.native) {
                 // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
                 const auto& f = lay.fmt[(size_t) l];
@@ -2680,21 +2682,31 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const int64_t e_ff = (tp_rank_ >= 0) ? (f.n_ff / 2) : f.n_ff;
                 const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, e_ff);
                 native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
-                                      nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
+                                      nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy, router_w);
             } else {
                 moe_grouped_s2(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
                                hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, dst_buf, cs);
             }
         };
+        static const bool combine_direct = [] { const char* v = std::getenv("STRATA_COMBINE_DIRECT"); return v != nullptr && std::atoi(v) != 0; }();
+        static const bool exp_down_fuse = [] { const char* v = std::getenv("STRATA_EXP_DOWN_FUSE"); return v != nullptr && std::atoi(v) != 0; }();
         bool hits_in_combine = false;
+        bool down_fused_acc = false;
         if (ar_on()) {
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, parts_out);
             stamp(l, 20, grp);
         } else if (gpu_plan_) {
             // v100opt STRATA_GPU_PLAN=1: plan already built on device by hybrid_plan_doorbell (zero waitA, zero plan copy, zero PCIe nodes)
+            hits_in_combine = moe_fuse_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n >= 1 &&
+                              native_moe_combine_enabled() && n <= 8 &&
+                              native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
+            down_fused_acc = exp_down_fuse && hits_in_combine && lay.native &&
+                             (lay.fmt[(size_t) l].d_type == 20 || lay.fmt[(size_t) l].d_type == 42) &&
+                             native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             stamp(l, 19, grp);
-            grouped(p_ptr, p_start, p_counts, 0, hit_out);
+            if (down_fused_acc) grouped(p_ptr, p_start, p_counts, 0, hit_acc_ + (size_t) tb * N, w_ + tb * K);
+            else grouped(p_ptr, p_start, p_counts, 0, hit_out);
             stamp(l, 20, grp);
             stamp(l, 21, grp);
             stamp(l, 22, grp);
@@ -2708,12 +2720,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             else
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
             stamp(l, 23, grp);
-            hits_in_combine = moe_fuse_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n >= 1 &&
-                              native_moe_combine_enabled() && n <= 8 &&
-                              native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             if (hits_in_combine) {
-                copy_miss_rows_from_mapped_unless(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
-                                                  p_dst, p_counts + 1, skip_ + grp, ring, cs);
+                const bool direct_ok = (down_fused_acc || combine_direct) &&
+                                       native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
+                if (!direct_ok)
+                    copy_miss_rows_from_mapped_unless(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+                                                      p_dst, p_counts + 1, skip_ + grp, ring, cs);
             } else {
                 copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N, p_dst, p_counts + 1, cs);
                 moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
@@ -2798,11 +2810,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         } else
         if (hits_in_combine) {
             try {
-                if (gpu_plan_)
-                    native_moe_combine_multi_hits_select(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
+                if (down_fused_acc)
+                    native_moe_combine_multi_hits_acc(m_ymiss_ + (size_t) tb * K * N, hit_acc_ + (size_t) tb * N,
+                                                      p_dst, p_counts + 1, w_ + tb * K, shared_ + tb * N, bo_ + tb * N,
+                                                      N, K, n, cs, sg_select_gated_[grp] ? (sh_g_ + tb) : nullptr);
+                else if (gpu_plan_) {
+                    const bool direct_ok = combine_direct &&
+                                           native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
+                    native_moe_combine_multi_hits_select(direct_ok ? (m_ymiss_ + (size_t) tb * K * N) : (parts_ + (size_t) tb * K * N),
+                                                         hit_out, p_dst, p_counts + 1, w_ + tb * K,
                                                          shared_ + tb * N, bo_ + tb * N, N, K, n, cs,
                                                          sg_select_gated_[grp] ? (sh_g_ + tb) : nullptr);
-                else
+                } else
                     native_moe_combine_multi_hits_added(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
                                                         shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }

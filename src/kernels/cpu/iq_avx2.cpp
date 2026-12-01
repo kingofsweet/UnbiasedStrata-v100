@@ -571,4 +571,96 @@ void iq4nl256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* c
     iq4nl256_down_rows_v(vnni_on() ? kIq256Vnni : 0, w, row_bytes, n, hq, nt, out, r0, r1);
 }
 
+namespace {
+template <int NT>
+void q20_256_rows_t(const uint8_t* w, size_t row_bytes, int nb, const block_q8_0* const* y, float* const* out,
+                    int r0, int r1) {
+    const int np = nb >> 1;   // pairs of Q2_0 blocks (64 weights each -> 128 weights/pair)
+    alignas(32) int8_t qp[NT][32][4][32];
+    alignas(16) int32_t sy[NT][128];
+    alignas(16) float dy[NT][128];
+    for (int t = 0; t < NT; ++t) {
+        for (int p = 0; p < np; ++p) {
+            for (int half = 0; half < 2; ++half) {
+                const int blk_i = 2 * p + half;
+                for (int k = 0; k < 2; ++k) {
+                    const block_q8_0& yb = y[t][blk_i * 2 + k];
+                    dy[t][blk_i * 2 + k] = h2f(yb.d);
+                    int32_t s = 0;
+                    const int dst_off = half * 16 + k * 8;
+                    for (int b = 0; b < 8; ++b) {
+                        const int8_t v0 = yb.qs[b * 4 + 0];
+                        const int8_t v1 = yb.qs[b * 4 + 1];
+                        const int8_t v2 = yb.qs[b * 4 + 2];
+                        const int8_t v3 = yb.qs[b * 4 + 3];
+                        qp[t][p][0][dst_off + b] = v0;
+                        qp[t][p][1][dst_off + b] = v1;
+                        qp[t][p][2][dst_off + b] = v2;
+                        qp[t][p][3][dst_off + b] = v3;
+                        s += (int32_t) v0 + (int32_t) v1 + (int32_t) v2 + (int32_t) v3;
+                    }
+                    sy[t][blk_i * 2 + k] = s;
+                }
+            }
+        }
+    }
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = w + (size_t) r * row_bytes;
+        float sumf[NT];
+        for (int t = 0; t < NT; ++t) sumf[t] = 0.0f;
+        for (int p = 0; p < np; ++p) {
+            const uint8_t* blk0 = row + (size_t) (2 * p) * 18;
+            const uint8_t* blk1 = blk0 + 18;
+            const float d0_0 = h2f(u16(blk0));
+            const float d0_1 = h2f(u16(blk1));
+            const __m256i c = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*) (blk0 + 2))),
+                _mm_loadu_si128((const __m128i*) (blk1 + 2)), 1);
+            const __m256i c0 = _mm256_and_si256(c, m3);
+            const __m256i c1 = _mm256_and_si256(_mm256_srli_epi16(c, 2), m3);
+            const __m256i c2 = _mm256_and_si256(_mm256_srli_epi16(c, 4), m3);
+            const __m256i c3 = _mm256_and_si256(_mm256_srli_epi16(c, 6), m3);
+            for (int t = 0; t < NT; ++t) {
+                __m256i s = _mm256_maddubs_epi16(c0, _mm256_load_si256((const __m256i*) qp[t][p][0]));
+                s = _mm256_add_epi16(s, _mm256_maddubs_epi16(c1, _mm256_load_si256((const __m256i*) qp[t][p][1])));
+                s = _mm256_add_epi16(s, _mm256_maddubs_epi16(c2, _mm256_load_si256((const __m256i*) qp[t][p][2])));
+                s = _mm256_add_epi16(s, _mm256_maddubs_epi16(c3, _mm256_load_si256((const __m256i*) qp[t][p][3])));
+                const __m256i i32 = _mm256_madd_epi16(s, ones);
+                const __m256i h = _mm256_hadd_epi32(i32, i32);
+                const __m128i sums4 = _mm_unpacklo_epi64(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
+                const __m128i adj4 = _mm_sub_epi32(sums4, _mm_load_si128((const __m128i*) &sy[t][4 * p]));
+                const __m128 f4 = _mm_mul_ps(_mm_cvtepi32_ps(adj4), _mm_load_ps(&dy[t][4 * p]));
+                const __m128 sumi2 = _mm_hadd_ps(f4, f4);
+                const float sumi0 = _mm_cvtss_f32(sumi2);
+                const float sumi1 = _mm_cvtss_f32(_mm_shuffle_ps(sumi2, sumi2, 1));
+                sumf[t] += d0_0 * sumi0;
+                sumf[t] += d0_1 * sumi1;
+            }
+        }
+        for (int t = 0; t < NT; ++t) out[t][r] = sumf[t];
+    }
+}
+}  // namespace
+
+bool q20_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out,
+                       int r0, int r1) {
+    if ((n & 127) != 0 || n <= 0) return false;
+    const int nb = n / 64;
+    if (nb > 64) return false;
+    const block_q8_0* y[8];
+    for (int t0 = 0; t0 < nt; t0 += 4) {
+        const int k = nt - t0 < 4 ? nt - t0 : 4;
+        for (int j = 0; j < k; ++j) y[j] = (const block_q8_0*) hq[t0 + j];
+        switch (k) {
+            case 1: q20_256_rows_t<1>(w, row_bytes, nb, y, out + t0, r0, r1); break;
+            case 2: q20_256_rows_t<2>(w, row_bytes, nb, y, out + t0, r0, r1); break;
+            case 3: q20_256_rows_t<3>(w, row_bytes, nb, y, out + t0, r0, r1); break;
+            default: q20_256_rows_t<4>(w, row_bytes, nb, y, out + t0, r0, r1); break;
+        }
+    }
+    return true;
+}
+
 }  // namespace strata::kernels::cpu

@@ -55,5 +55,9 @@ void iq4nl256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* c
 /// The same in a given variant (only the kIq256Vnni bit matters here).
 void iq4nl256_down_rows_v(int variant, const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
                           float* const* out, int r0, int r1);
+/// Phase 22D (STRATA_CPU_DOWN_AVX2=1): bit-exact AVX2 bit-plane Q2_0 (type 42) down rows against Q8_0 activations
+/// (ggml-cpu has no x86 AVX2 dot for Q2_0 and falls back to scalar generic). Returns false if n is unsupported.
+bool q20_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
+                       float* const* out, int r0, int r1);
 
 }  // namespace strata::kernels::cpu

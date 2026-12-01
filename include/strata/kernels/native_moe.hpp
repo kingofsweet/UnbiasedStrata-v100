@@ -29,6 +29,11 @@ void native_moe_combine_multi_hits_added(const float* parts, const float* hits, 
 void native_moe_combine_multi_hits_select(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
                                           const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
                                           int n_tok, void* stream, const float* shared_gate = nullptr);
+/// Phase 22B (STRATA_EXP_DOWN_FUSE=1): combines pre-accumulated VRAM hit sums (`hit_acc`, [n_tok, n_embd], zeroed on exit)
+/// with CPU miss rows (`parts`, e.g. zero-copy mapped m_ymiss_) and optional gated `shared` in 1-warp/CTA layout.
+void native_moe_combine_multi_hits_acc(const float* parts, float* hit_acc, const int32_t* dst, const int32_t* count,
+                                       const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
+                                       int n_tok, void* stream, const float* shared_gate = nullptr);
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream);
 /// STRATA_VERIFY_RESIDENT: the same, reading every part as `0.0f + hit[i]` - bitwise what a zeroed part row plus

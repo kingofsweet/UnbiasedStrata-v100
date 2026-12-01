@@ -53,6 +53,7 @@ struct HcArgs {
     float* il_dl = nullptr;   // v100opt P13: the interleaved copy's scales, or null
     int    il_cp = 0;         // v100opt P13: native_q8_1_il_cp(T)
     bool   det = false;       // v100opt P14: STRATA_HC_SFNX_DET: device-scope fences on the grid barriers
+    bool   u4 = false;        // v100opt P22C: STRATA_HC_SFNX_U4: 128-bit uint4 weight loads + 4 FMAs/tok in down
 };
 
 __device__ __forceinline__ float rprime(const HcArgs& a, int t, int c, int i) {
@@ -185,25 +186,55 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         // the thread's weights to registers, then one pass per row t (rolled: unrolled over T the kernel is tens of KB
         // of code, fetched cold at every launch)
         if (rr < LR) {
-            const uint2* w2 = reinterpret_cast<const uint2*>(a.w_down.q + (size_t) rr * D + col0);
-            const uint16_t* wd = a.w_down.d + ((size_t) rr * D + col0) / 32;
-            uint2 u[NQ];
-            float sc[NQ];
+            if (a.u4) {
+                constexpr int NQ4 = H_SL / 16 / H_TPRD;
+                const uint4* w4 = reinterpret_cast<const uint4*>(a.w_down.q + (size_t) rr * D + col0);
+                const uint16_t* wd = a.w_down.d + ((size_t) rr * D + col0) / 32;
+                uint4 u4[NQ4];
+                float sc4[NQ4];
 #pragma unroll
-            for (int q = 0; q < NQ; ++q) {
-                u[q] = __ldg(w2 + q * H_TPRD + j);
-                sc[q] = f16(__ldg(wd + (q * H_TPRD + j) / 4));
-            }
+                for (int q = 0; q < NQ4; ++q) {
+                    const int ch16 = q * H_TPRD + j;
+                    u4[q] = __ldg(w4 + ch16);
+                    sc4[q] = f16(__ldg(wd + (ch16 >> 1)));
+                }
 #pragma unroll 1
-            for (int k = 0; k < T; ++k) {
-                float acc = 0.f;
+                for (int k = 0; k < T; ++k) {
+                    float acc = 0.f;
+#pragma unroll
+                    for (int q = 0; q < NQ4; ++q) {
+                        const int ch16 = q * H_TPRD + j;
+                        const int4 xv = *reinterpret_cast<const int4*>(&xq[k][ch16 * 16]);
+                        int s16 = __dp4a((int) u4[q].x, xv.x, 0);
+                        s16 = __dp4a((int) u4[q].y, xv.y, s16);
+                        s16 = __dp4a((int) u4[q].z, xv.z, s16);
+                        s16 = __dp4a((int) u4[q].w, xv.w, s16);
+                        acc = fmaf(sc4[q] * xd[k][ch16 >> 1], (float) s16, acc);
+                    }
+                    for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+                    if (live && j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
+                }
+            } else {
+                const uint2* w2 = reinterpret_cast<const uint2*>(a.w_down.q + (size_t) rr * D + col0);
+                const uint16_t* wd = a.w_down.d + ((size_t) rr * D + col0) / 32;
+                uint2 u[NQ];
+                float sc[NQ];
 #pragma unroll
                 for (int q = 0; q < NQ; ++q) {
-                    const int ch = q * H_TPRD + j;
-                    acc = fmaf(sc[q] * xd[k][ch / 4], (float) dot8i(u[q], *reinterpret_cast<const int2*>(&xq[k][ch * 8])), acc);
+                    u[q] = __ldg(w2 + q * H_TPRD + j);
+                    sc[q] = f16(__ldg(wd + (q * H_TPRD + j) / 4));
                 }
-                for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-                if (live && j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
+#pragma unroll 1
+                for (int k = 0; k < T; ++k) {
+                    float acc = 0.f;
+#pragma unroll
+                    for (int q = 0; q < NQ; ++q) {
+                        const int ch = q * H_TPRD + j;
+                        acc = fmaf(sc[q] * xd[k][ch / 4], (float) dot8i(u[q], *reinterpret_cast<const int2*>(&xq[k][ch * 8])), acc);
+                    }
+                    for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+                    if (live && j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
+                }
             }
         } else {
             const uint4* w4 = reinterpret_cast<const uint4*>(a.w_inj + (size_t) (rr - LR) * D + col0);

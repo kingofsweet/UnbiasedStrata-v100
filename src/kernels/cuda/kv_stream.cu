@@ -177,6 +177,31 @@ __global__ void copy_kernel(KvStreamMap m, Runs r) {
     }
 }
 
+// Phase 22A (STRATA_KV_COPY_OPT=1): flatten all 2..4 runs into one parallel 16B copy wave per missed block
+// so PCIe reads for K/V codes and scales issue concurrently instead of serially.
+__global__ void copy_kernel_flat(KvStreamMap m, Runs r) {
+    const int need = m.ctl[2];
+    if (blockIdx.x >= need) return;
+    int off[5];
+    off[0] = 0;
+#pragma unroll
+    for (int a = 0; a < 4; ++a) off[a + 1] = off[a] + (a < r.n ? (r.len[a] >> 4) : 0);
+    const int total = off[r.n];
+    for (int k = blockIdx.x; k < need; k += gridDim.x) {
+        const long long b = m.miss_block[k], sl = m.miss_slot[k];
+        for (int idx = threadIdx.x; idx < total; idx += blockDim.x) {
+            int a = 0;
+            if (r.n > 1 && idx >= off[1]) a = 1;
+            if (r.n > 2 && idx >= off[2]) a = 2;
+            if (r.n > 3 && idx >= off[3]) a = 3;
+            const int i = idx - off[a];
+            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
+            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
+            dst[i] = src[i];
+        }
+    }
+}
+
 __global__ void reset_kernel(KvStreamMap m) {
     const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
     for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = -1;
@@ -229,7 +254,9 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     }
     resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
-    copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+    static const bool copy_opt = [] { const char* v = std::getenv("STRATA_KV_COPY_OPT"); return v != nullptr && std::atoi(v) != 0; }();
+    if (copy_opt) copy_kernel_flat<<<96, 288, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+    else copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
     check("copy");
 }
 
