@@ -541,7 +541,16 @@ bool whole_tiles(int t, int64_t w_rows, int n_experts) {
 int direct_mode() {
     static const int mode = [] {
         const char* v = std::getenv("STRATA_MMQ_DIRECT");
-        const int m = v ? std::atoi(v) : 0;
+        int m = 0;
+        if (v != nullptr) {
+            m = std::atoi(v);
+        } else if (tab_built()) {
+            // Phase 23: default ON on Volta (sm_70) when pointer-table MMQ is compiled in; STRATA_MMQ_DIRECT=0 disables.
+            int dev = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+            const ggml_cuda_device_info& info = ggml_cuda_info();
+            if (dev >= 0 && dev < info.device_count && info.devices[dev].cc == 700) m = 1;
+        }
         if (m != 1 && m != 2) return 0;
         if (!tab_built()) {
             std::fprintf(stderr, "strata: STRATA_MMQ_DIRECT=%d is ignored: this build has no pointer-table MMQ "

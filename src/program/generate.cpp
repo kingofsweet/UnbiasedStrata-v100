@@ -10382,6 +10382,7 @@ int main(int argc, char** argv) {
             int32_t first_now = -1;        // where its buffers are laid out now
             int64_t lent_chunk = 0;
             std::vector<std::pair<int32_t, int32_t>> lent;
+            bool refill_issued = false;
         };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
         // per layer), otherwise max_blob each.
@@ -10670,7 +10671,10 @@ int main(int argc, char** argv) {
                     sb = st.cache.device_slot(pf_parts[i + 1].first);
                     sbb = part_bytes(pf_parts[i + 1], pf_parts[i + 1].first);
                 }
-                if (share_pool) st.sp.set_cpu_pool(&pool);   // one stage at a time takes it for a chunk (prefill.cpp)
+                if (share_pool) {
+                    st.sp.set_cpu_pool(&pool);   // one stage at a time takes it for a chunk (prefill.cpp)
+                    if (pool_b) st.sp.set_cpu_pool2(pool_b.get());
+                }
                 if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream,
                                 err, sb, sbb)) {
                     err = "layer split, CUDA" + std::to_string(st.dev) + " prompt path: " + err;
@@ -10678,7 +10682,10 @@ int main(int argc, char** argv) {
                 }
             }
             if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
-            if (share_pool) sp.set_cpu_pool(&pool);
+            if (share_pool) {
+                sp.set_cpu_pool(&pool);
+                if (pool_b) sp.set_cpu_pool2(pool_b.get());
+            }
             if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
                          o.prefill_head_alias))
                 return err.find("do not fit") != std::string::npos ? 2 : 1;
@@ -15253,11 +15260,12 @@ int main(int argc, char** argv) {
                     if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
                     host_res[(size_t) i] = slot;
                 }
+                p.refill_issued = true;
                 return true;
             };
             auto refill_wait = [&](PfPart& p, std::string& e) -> bool {
                 const strata::core::OnDevice on(p.dev);
-                if (!p.cache->sync_queued(e)) return false;
+                if (!p.cache->sync_queued(e)) { p.refill_issued = false; return false; }
 #if defined(_WIN32)
                 // The copies have landed: the file pages touched by the loan need not stay in the working set.
                 for (const auto& [i, slot] : p.lent)
@@ -15265,24 +15273,38 @@ int main(int argc, char** argv) {
 #endif
                 p.lent.clear();
                 p.lent_chunk = 0;
+                p.refill_issued = false;
                 return true;
             };
             auto refill_one = [&](PfPart& p, std::string& e) -> bool {
                 if (p.lent.empty()) return true;
-                return refill_issue(p, e) && refill_wait(p, e);
+                if (!p.refill_issued && !refill_issue(p, e)) return false;
+                return refill_wait(p, e);
             };
             // #340: with several stages every stage's copies go out first (each card on its own link), then each is
             // waited for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
             // STRATA_REFILL_SERIAL=1: stage after stage, as 0.1.30/0.1.31.
             static const bool refill_serial = std::getenv("STRATA_REFILL_SERIAL") != nullptr;
+            static const bool refill_overlap = [] {
+                const char* v = std::getenv("STRATA_REFILL_OVERLAP");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            bool refill_ov_ok = true;
+            std::string refill_ov_err;
             auto refill = [&](std::string& e) -> bool {
                 const auto t_rf = Clock::now();
+                if (!refill_ov_ok) {
+                    e = refill_ov_err;
+                    refill_ov_ok = true;
+                    refill_ov_err.clear();
+                    return false;
+                }
                 int64_t n_lent = 0, n_parts = 0;
                 for (PfPart& p : pf_parts)
                     if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
                 if (n_parts > 1 && !refill_serial) {
                     for (PfPart& p : pf_parts)
-                        if (!p.lent.empty() && !refill_issue(p, e)) return false;
+                        if (!p.lent.empty() && !p.refill_issued && !refill_issue(p, e)) return false;
                     for (PfPart& p : pf_parts)
                         if (!p.lent.empty() && !refill_wait(p, e)) return false;
                 } else {
@@ -15451,6 +15473,20 @@ int main(int argc, char** argv) {
                 } seg_plan_scope{seg_plan};
                 auto run = [&](int64_t q, int64_t r) -> bool {
                     if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
+                    const bool ov = refill_overlap && b0 == n - 1 && r == b0 && pf_parts.size() > 1 &&
+                                    !pf_parts[0].lent.empty() && !pf_parts[0].refill_issued &&
+                                    srcp == &arena_src && !o.prefill_head_alias;
+                    if (ov) {
+                        sp.on_stage0_done = [&] {
+                            if (!pf_parts[0].lent.empty() && !pf_parts[0].refill_issued) {
+                                if (!refill_issue(pf_parts[0], refill_ov_err)) refill_ov_ok = false;
+                            }
+                        };
+                    }
+                    struct Stage0DoneGuard {
+                        strata::prefill::Prefill& p;
+                        ~Stage0DoneGuard() { p.on_stage0_done = nullptr; }
+                    } stage0_guard{sp};
                     return sp.run(ids.data() + q, r - q, q, e);
                 };
                 // (a layer split reads its stages as a pipeline over one run's chunks: beside slots a chunk at a time, with

@@ -185,6 +185,11 @@ public:
     /// mid-prompt checkpoint takes each stage's part.  Runs on that stage's thread, with its device current.
     std::function<bool(int64_t done, std::string& err)> on_stage_chunk;
 
+    /// Phase 23D-3: called on stage 0 right after `run_impl` finishes (all stage-0 streams synchronized, no stop)
+    /// and before `drain_pipeline` waits on downstream stages — lets stage 0 overlap its lent-slot refill with
+    /// downstream stages' final chunk.
+    std::function<void()> on_stage0_done;
+
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;
     /// The first stage only, checked before every chunk but the first: true ends the run there as if the prompt
@@ -230,6 +235,8 @@ public:
     /// thread runs meanwhile (no batch slots); on a layer split every stage may have it - one stage at a time takes it
     /// for a chunk. Set before `init`.
     void set_cpu_pool(kernels::cpu::ExpertPool* pool);
+    /// Phase 23D (STRATA_CPU_SHARE_DUAL=1): optional second NUMA-pinned CPU pool (socket 1, experts >= n_expert/2).
+    void set_cpu_pool2(kernels::cpu::ExpertPool* pool);
     /// With STRATA_PREFILL_CPU_SHARE set and `applies` (a pool will be set): the chunks staged after their routing - the
     /// only ones the share applies to - go up to STRATA_PREFILL_CPU_SHARE_MAX tokens (default 3072) instead of 1024.
     /// Before any `bytes_needed` (the ring and the small-chunk buffers follow the limit); `init` also sets it.
@@ -251,6 +258,7 @@ private:
     static uint64_t bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                       bool owned_pages, bool src);
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;   ///< set_cpu_pool
+    kernels::cpu::ExpertPool* cpu_pool2_ = nullptr;  ///< set_cpu_pool2 (NUMA node 1)
     int tp_rank_ = -1;                                ///< set_tp: -1 = full-geometry (default, unchanged)
     TpGeom tp_geom_{};                                ///< set_tp: the FULL model geometry when tp_rank_ >= 0
     /// Half the head geometry this prompt path writes (v100opt TP).  `full` is the file-scope full-geometry

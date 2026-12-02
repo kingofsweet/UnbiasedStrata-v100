@@ -596,6 +596,17 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     note(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH), "cublasSetMathMode");
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
+#if !defined(__HIPCC__)
+    static const bool prealloc = [] { const char* v = std::getenv("STRATA_GEMM_PREALLOC"); return v == nullptr || std::atoi(v) != 0; }();
+    if (prealloc && bf16_converts_x()) {
+        // Pre-size BF16->FP16 TC scratch (largest BF16 weight 2560x2560 = 12.8 MiB, X slice = 20 MiB) to avoid cold first-prompt cudaMalloc stalls.
+        const int64_t w_want = 2560ll * 2560ll, x_want = 10ll << 20;
+        if (tc_w_elems_ < w_want && cudaMalloc((void**) &tc_w_, (size_t) w_want * 2) == cudaSuccess) tc_w_elems_ = w_want;
+        else cudaGetLastError();
+        if (tc_x_elems_ < x_want && cudaMalloc((void**) &tc_x_, (size_t) x_want * 2) == cudaSuccess) tc_x_elems_ = x_want;
+        else cudaGetLastError();
+    }
+#endif
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     hipblaslt_state_ = create_hipblaslt_state(workspace_, ws_bytes).release();
 #endif

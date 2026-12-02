@@ -2376,6 +2376,36 @@ void fused_gr_dequant_q8s(const uint8_t* q8s, uint16_t* bf16, int64_t n_blocks, 
     gr_dequant_q8s_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(q8s, bf16, n_blocks);
 }
 
+__global__ void __launch_bounds__(256) gr_dequant_q8s_f16_kernel(const uint8_t* __restrict__ q8s, uint16_t* __restrict__ out, int64_t nb) {
+    const int64_t b = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (b >= nb) return;
+    const uint16_t* sc = (const uint16_t*) (q8s + nb * 32);
+    const float d = __half2float(__ushort_as_half((unsigned short) sc[b]));
+    float f = d * (float) (int8_t) q8s[b * 32 + lane];
+    if (f > 65504.0f) f = 65504.0f;
+    else if (f < -65504.0f) f = -65504.0f;
+    out[b * 32 + lane] = __half_as_ushort(__float2half_rn(f));
+}
+__global__ void __launch_bounds__(256) gr_dequant_q8_0_f16_kernel(const uint8_t* __restrict__ q8, uint16_t* __restrict__ out, int64_t nb) {
+    const int64_t b = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (b >= nb) return;
+    const uint8_t* blk = q8 + b * 34;
+    const uint16_t bits = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+    const float d = __half2float(__ushort_as_half((unsigned short) bits));
+    float f = d * (float) (int8_t) blk[2 + lane];
+    if (f > 65504.0f) f = 65504.0f;
+    else if (f < -65504.0f) f = -65504.0f;
+    out[b * 32 + lane] = __half_as_ushort(__float2half_rn(f));
+}
+void fused_gr_dequant_q8s_f16(const uint8_t* q8s, uint16_t* f16, int64_t n_blocks, void* stream) {
+    gr_dequant_q8s_f16_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(q8s, f16, n_blocks);
+}
+void fused_gr_dequant_q8_0_f16(const uint8_t* q8, uint16_t* f16, int64_t n_blocks, void* stream) {
+    gr_dequant_q8_0_f16_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(q8, f16, n_blocks);
+}
+
 void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks, void* stream) {
     gr_quantize_q8_0_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(bf16, out, n_blocks);
 }

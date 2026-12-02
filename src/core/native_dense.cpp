@@ -612,6 +612,20 @@ const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int 
     return (const uint16_t*) buf;
 }
 
+const uint16_t* NativeDense::hc_f16_view(const WeightRef& w, void* stream, int slot, int cls) {
+    if (w.hc_q8 == nullptr) return nullptr;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || slot < 0 || slot > 1 || cls < 0 || cls > 1) return nullptr;
+    void* buf = g_hc_scratch[dev][cls][slot];
+    if (buf == nullptr) return nullptr;
+    if (cls == 0 && g_hc_ev_set[dev][slot]) cudaStreamWaitEvent((cudaStream_t) stream, g_hc_ev[dev][slot], 0);
+    if (strata::kernels::hc_sfnx_enabled())
+        strata::kernels::fused_gr_dequant_q8s_f16((const uint8_t*) w.hc_q8, (uint16_t*) buf, w.elements / 32, stream);
+    else
+        strata::kernels::fused_gr_dequant_q8_0_f16((const uint8_t*) w.hc_q8, (uint16_t*) buf, w.elements / 32, stream);
+    return (const uint16_t*) buf;
+}
+
 void NativeDense::hc_bf16_release(void* stream, int slot, int cls) {
     int dev = 0;
     if (cls != 0 || slot < 0 || slot > 1 || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_hc_ev[dev][slot] == nullptr) return;

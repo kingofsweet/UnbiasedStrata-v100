@@ -62,6 +62,9 @@ void fused_gr_read(const FusedGrArgs& a, void* stream);
 void fused_gr_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, void* stream);
 /// v100opt: the same, for a matrix converted in place to the sFNX layout (STRATA_HC_SFNX=1, hc_sfnx_convert)
 void fused_gr_dequant_q8s(const uint8_t* q8s, uint16_t* bf16, int64_t n_blocks, void* stream);
+/// Phase 23D (STRATA_HC_F16_DIRECT=1): direct Q8S / Q8_0 -> FP16 dequant for Volta FP16 TC prompt GEMMs
+void fused_gr_dequant_q8s_f16(const uint8_t* q8s, uint16_t* f16, int64_t n_blocks, void* stream);
+void fused_gr_dequant_q8_0_f16(const uint8_t* q8, uint16_t* f16, int64_t n_blocks, void* stream);
 void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks, void* stream);
 
 /// Plan v0.3 P6: the same read for up to 8 tokens that share the weights (a verify window): the weights are read

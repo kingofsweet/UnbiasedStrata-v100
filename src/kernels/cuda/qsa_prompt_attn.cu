@@ -146,7 +146,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
         S.qh[h][d] = hi;
         S.ql[h][d] = __float2half_rn(x - __half2float(hi));
     }
-    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; }
+    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; S.alpha[t] = 0.0f; }
 
     float acc[8][4];
 #pragma unroll
@@ -564,7 +564,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
     if (lane == 0) S.qmax[warp] = qm;
-    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; }
+    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; S.alpha[t] = 0.0f; }
     __syncthreads();
     qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
     int qe = 0;
@@ -823,7 +823,7 @@ __global__ void __launch_bounds__(THREADS) decode_attn_i8_split_kernel(const flo
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
     if (lane == 0) S.qmax[warp] = qm;
-    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; }
+    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; S.alpha[t] = 0.0f; }
     __syncthreads();
     qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
     int qe = 0;
@@ -1546,7 +1546,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
         S.qh[h][d] = hi;
         S.ql[h][d] = __float2half_rn(x - __half2float(hi));
     }
-    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; }
+    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; S.alpha[t] = 0.0f; }
 
     float acc[2][2][8];
 #pragma unroll
@@ -1805,9 +1805,353 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
         }
 }
 
+// Phase 23C (STRATA_PA_V70_OPT=1): Volta sm_70 INT8-KV prompt attention with 31.0 KB SMEM (3 blocks/SM vs 2),
+// K/V SMEM union, register-prefetched K/V overlapped with MMAs, 4-cell packed uint32 V (1 LDS vs 4 byte loads),
+// and redundant double barrier removed. Exact same hi+lo m8n8k4 FP16 TC arithmetic.
+struct Smem70Opt {
+    __half qh[G][QS];
+    __half ql[G][QS];
+    union {
+        int8_t k[CH][HD + 16];
+        uint32_t v4[CH / 4][HD + 4];
+    } kv;
+    float part[4][G][CH + 4];
+    float s[G][CH + 4];
+    float ks[CH][4];
+    float vs[CH][4];
+    float qmax[THREADS / 32];
+    float alpha[16];
+    float lsum[16];
+    float mrow[16];
+    long long row[2][CH];
+};
+
+__global__ void __launch_bounds__(THREADS, 3) prompt_attn_v70_opt_kernel(const float* __restrict__ q, QsaAttnPools p,
+                                                                         const int32_t* __restrict__ ids,
+                                                                         const int32_t* __restrict__ steps,
+                                                                         int n_kv_heads, int page_size,
+                                                                         float scale_log2, float* __restrict__ attn,
+                                                                         int cap) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    Smem70Opt& S = *reinterpret_cast<Smem70Opt*>(smem_raw);
+    const int qi = blockIdx.x, kvh = blockIdx.y;
+    const int n_head = n_kv_heads * G;
+    q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    ids += (size_t) qi * cap;
+    const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int qp = (lane >> 2) & 3, jj = (lane & 3) + 4 * (lane >> 4);
+    const int crow = (lane & 1) + 4 * (lane >> 4);
+    const int ccol = lane & 2;
+
+    float qm = 0.0f;
+    for (int i = t; i < G * HD; i += THREADS) qm = fmaxf(qm, fabsf(q[i]));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
+    if (lane == 0) S.qmax[warp] = qm;
+    __syncthreads();
+    qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
+    int qe = 0;
+    if (qm > 0.0f) frexpf(qm, &qe);
+    const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
+    for (int i = t; i < G * HD; i += THREADS) {
+        const int h = i / HD, d = i % HD;
+        const float x = q[(size_t) h * HD + d] * qup;
+        const __half hi = __float2half_rn(x);
+        S.qh[h][d] = hi;
+        S.ql[h][d] = __float2half_rn(x - __half2float(hi));
+    }
+    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; S.alpha[t] = 0.0f; }
+
+    float acc[2][2][8];
+#pragma unroll
+    for (int rb = 0; rb < 2; ++rb)
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[rb][nt][i] = 0.0f;
+
+    auto resolve_rows = [&](int c0, int slot) {
+        const int nh = min(CH, n - c0);
+        if (t < CH) {
+            long long r = -1;
+            if (t < nh) {
+                const int cell = __ldg(ids + c0 + t);
+                const long long page = (long long) __ldg(p.page_table + cell / page_size);
+                r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            }
+            S.row[slot][t] = r;
+        }
+    };
+    auto fetch_k = [&](int slot, uint4 kx[4], float& ks_r) {
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int i = t + u * THREADS;
+            const int c = i >> 4, pc = i & 15;
+            const long long r = S.row[slot][c];
+            kx[u] = r >= 0 ? __ldg(reinterpret_cast<const uint4*>(p.k_q + r * HD) + pc) : make_uint4(0, 0, 0, 0);
+        }
+        const int c = t >> 2, g = t & 3;
+        const long long r = S.row[slot][c];
+        ks_r = r >= 0 ? __half2float(__ushort_as_half(__ldg(p.k_scale + r * (HD / KV_Q8_GROUP) + g))) : 0.0f;
+    };
+    auto fetch_v = [&](int slot, uint4 vx[4], float& vs_r) {
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int idx = u * THREADS + t;
+            const int ks = idx >> 6, pc = (idx >> 2) & 15, sub = idx & 3;
+            const long long r = S.row[slot][ks * 4 + sub];
+            vx[u] = r >= 0 ? __ldg(reinterpret_cast<const uint4*>(p.v_q + r * HD) + pc) : make_uint4(0, 0, 0, 0);
+        }
+        const int c = t >> 2, g = t & 3;
+        const long long r = S.row[slot][c];
+        vs_r = r >= 0 ? __half2float(__ushort_as_half(__ldg(p.v_scale + r * (HD / KV_Q8_GROUP) + g))) : 0.0f;
+    };
+
+    const int n_chunks = (n + CH - 1) / CH;
+    uint4 kx[4], vx[4];
+    float ks_r = 0.0f, vs_r = 0.0f;
+    if (n_chunks > 0) {
+        resolve_rows(0, 0);
+        __syncthreads();
+        fetch_k(0, kx, ks_r);
+        fetch_v(0, vx, vs_r);
+    }
+
+    for (int ci = 0; ci < n_chunks; ++ci) {
+        const int c0 = ci * CH;
+        const int nh = min(CH, n - c0);
+        const int cur = ci & 1, nxt = cur ^ 1;
+        const bool more = ci + 1 < n_chunks;
+        if (more) resolve_rows(c0 + CH, nxt);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int i = t + u * THREADS;
+            const int c = i >> 4, pc = i & 15;
+            *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.kv.k[c][0]) + pc * 16) = kx[u];
+        }
+        S.ks[t >> 2][t & 3] = ks_r;
+        __syncthreads();
+
+        // q.k via m8n8k4 (hi + lo chains)
+        {
+            float tg[2][8], tgl[2][8];
+#pragma unroll
+            for (int rb = 0; rb < 2; ++rb)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) tg[rb][i] = tgl[rb][i] = 0.0f;
+            const int cell_b = qp * 8 + jj;
+#pragma unroll
+            for (int ks = 0; ks < 16; ++ks) {
+                const int d0 = warp * 64 + ks * 4;
+                const uint32_t raw = *reinterpret_cast<const uint32_t*>(&S.kv.k[cell_b][d0]);
+                const uint32_t b0 = i8x2_to_h2(raw & 0xffffu);
+                const uint32_t b1 = i8x2_to_h2(raw >> 16);
+                const uint2 ah0 = *reinterpret_cast<const uint2*>(&S.qh[jj][d0]);
+                const uint2 al0 = *reinterpret_cast<const uint2*>(&S.ql[jj][d0]);
+                mma884(tg[0], ah0.x, ah0.y, b0, b1);
+                mma884(tgl[0], al0.x, al0.y, b0, b1);
+                uint2 ah1 = make_uint2(0, 0), al1 = make_uint2(0, 0);
+                if (8 + jj < G) {
+                    ah1 = *reinterpret_cast<const uint2*>(&S.qh[8 + jj][d0]);
+                    al1 = *reinterpret_cast<const uint2*>(&S.ql[8 + jj][d0]);
+                }
+                mma884(tg[1], ah1.x, ah1.y, b0, b1);
+                mma884(tgl[1], al1.x, al1.y, b0, b1);
+            }
+#pragma unroll
+            for (int rb = 0; rb < 2; ++rb)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int row = rb * 8 + crow + 2 * ((i >> 1) & 1);
+                    if (row < G) {
+                        const int cell = qp * 8 + ccol + 4 * (i >> 2) + (i & 1);
+                        S.part[warp][row][cell] = (tg[rb][i] + tgl[rb][i]) * S.ks[cell][warp];
+                    }
+                }
+        }
+        __syncthreads();
+
+        // Online softmax + register-transpose V into S.kv.v4 + prefetch next K
+        {
+            constexpr int PER = CH / 8;
+            const int r = t >> 3, sub = t & 7;
+            if (r < G) {
+                float x[PER], mx = -INFINITY;
+#pragma unroll
+                for (int j = 0; j < PER; ++j) {
+                    const int c = sub * PER + j;
+                    const float sum4 = ((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c];
+                    x[j] = c < nh ? sum4 * qdown : -INFINITY;
+                    mx = fmaxf(mx, x[j]);
+                }
+#pragma unroll
+                for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+                const float m_old = S.mrow[r];
+                const float m_new = fmaxf(m_old, mx);
+                float sum = 0.0f;
+#pragma unroll
+                for (int j = 0; j < PER; ++j) {
+                    const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
+                    S.s[r][sub * PER + j] = e;
+                    sum += e;
+                }
+#pragma unroll
+                for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                if (sub == 0) {
+                    const float a = m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new);
+                    S.alpha[r] = a;
+                    S.lsum[r] = fmaf(S.lsum[r], a, sum);
+                    S.mrow[r] = m_new;
+                }
+            }
+            // In-register 4x4 byte transpose of V into 4-cell packed uint32_t S.kv.v4[ks][d]
+            const int sub4 = lane & 3;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int idx = u * THREADS + t;
+                const int ks = idx >> 6, pc = (idx >> 2) & 15;
+                const uint32_t w[4] = {vx[u].x, vx[u].y, vx[u].z, vx[u].w};
+                uint32_t cw[4];
+                cw[sub4] = w[sub4];
+                cw[sub4 ^ 1] = __shfl_xor_sync(0xffffffffu, w[sub4 ^ 1], 1);
+                cw[sub4 ^ 2] = __shfl_xor_sync(0xffffffffu, w[sub4 ^ 2], 2);
+                cw[sub4 ^ 3] = __shfl_xor_sync(0xffffffffu, w[sub4 ^ 3], 3);
+                uint32_t o[4];
+                tr4x4(cw[0], cw[1], cw[2], cw[3], o);
+                *reinterpret_cast<uint4*>(&S.kv.v4[ks][pc * 16 + sub4 * 4]) = make_uint4(o[0], o[1], o[2], o[3]);
+            }
+            S.vs[t >> 2][t & 3] = vs_r;
+            if (more) fetch_k(nxt, kx, ks_r);
+        }
+        __syncthreads();
+
+        // p.v via m8n8k4 reading single 32-bit packed V word (zero bank conflicts)
+        {
+            float vmax = S.vs[lane][warp];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
+            const float vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f, vdown = vmax * (1.0f / 16384.0f);
+            float tmp[2][2][8], tmpl[2][2][8];
+#pragma unroll
+            for (int rb = 0; rb < 2; ++rb)
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) tmp[rb][nt][i] = tmpl[rb][nt][i] = 0.0f;
+#pragma unroll
+            for (int ks = 0; ks < CH / 4; ++ks) {
+                const int c0_ = ks * 4;
+                float w[4];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) w[e] = S.vs[c0_ + e][warp] * vup;
+                uint2 ah[2], al[2];
+#pragma unroll
+                for (int rb = 0; rb < 2; ++rb) {
+                    const int rrow = rb * 8 + jj;
+                    if (rrow < G) {
+                        const float4 pv = *reinterpret_cast<const float4*>(&S.s[rrow][c0_]);
+                        const float p0 = pv.x * w[0], p1 = pv.y * w[1], p2 = pv.z * w[2], p3 = pv.w * w[3];
+                        ah[rb].x = pack_h2(p0, p1);
+                        ah[rb].y = pack_h2(p2, p3);
+                        const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&ah[rb].x));
+                        const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&ah[rb].y));
+                        al[rb].x = pack_h2(p0 - f01.x, p1 - f01.y);
+                        al[rb].y = pack_h2(p2 - f23.x, p3 - f23.y);
+                    } else {
+                        ah[rb] = make_uint2(0, 0);
+                        al[rb] = make_uint2(0, 0);
+                    }
+                }
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int d = warp * 64 + qp * 16 + nt * 8 + jj;
+                    const uint32_t xv = S.kv.v4[ks][d];
+                    const uint32_t b0 = i8x2_to_h2(xv & 0xffffu);
+                    const uint32_t b1 = i8x2_to_h2(xv >> 16);
+#pragma unroll
+                    for (int rb = 0; rb < 2; ++rb) {
+                        mma884(tmp[rb][nt], ah[rb].x, ah[rb].y, b0, b1);
+                        mma884(tmpl[rb][nt], al[rb].x, al[rb].y, b0, b1);
+                    }
+                }
+            }
+#pragma unroll
+            for (int rb = 0; rb < 2; ++rb) {
+                float a_[2];
+                a_[0] = S.alpha[rb * 8 + crow];
+                a_[1] = S.alpha[rb * 8 + crow + 2];
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        acc[rb][nt][i] = fmaf(acc[rb][nt][i], a_[(i >> 1) & 1], (tmp[rb][nt][i] + tmpl[rb][nt][i]) * vdown);
+            }
+        }
+        if (more) {
+            fetch_v(nxt, vx, vs_r);
+            __syncthreads();
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int rb = 0; rb < 2; ++rb)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int row = rb * 8 + crow + 2 * h;
+            if (row >= G) continue;
+            const float l = S.lsum[row];
+            const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+                for (int hh = 0; hh < 2; ++hh) {
+                    const int i = hh * 4 + h * 2;
+                    const int d = warp * 64 + qp * 16 + nt * 8 + ccol + 4 * hh;
+                    *reinterpret_cast<float2*>(attn + (size_t) row * HD + d) =
+                        make_float2(acc[rb][nt][i] * inv, acc[rb][nt][i + 1] * inv);
+                }
+        }
+}
+
 template <int KV_MODE>
 bool launch70(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
               const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
+    if constexpr (KV_MODE == 1) {
+        static const bool opt = [] { const char* v = std::getenv("STRATA_PA_V70_OPT"); return v == nullptr || std::atoi(v) != 0; }();
+        if (opt) {
+            static bool attr_opt[64] = {};
+            int dev = 0;
+            cudaGetDevice(&dev);
+            const int bytes = (int) sizeof(Smem70Opt);
+            if (dev >= 0 && dev < 64) {
+                if (!attr_opt[dev]) {
+                    if (cudaFuncSetAttribute(prompt_attn_v70_opt_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) ==
+                        cudaSuccess) {
+                        attr_opt[dev] = true;
+                    } else {
+                        cudaGetLastError();
+                    }
+                }
+                if (attr_opt[dev]) {
+                    const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
+                    for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
+                        const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
+                        prompt_attn_v70_opt_kernel<<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+                            q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
+                            (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
+                    }
+                    const cudaError_t e = cudaGetLastError();
+                    if (e != cudaSuccess) {
+                        std::fprintf(stderr, "qsa_prompt_attn_batch (sm_70 opt): %s\n", cudaGetErrorString(e));
+                        std::exit(1);
+                    }
+                    return true;
+                }
+            }
+        }
+    }
     static bool attr[64] = {};
     int dev = 0;
     cudaGetDevice(&dev);
@@ -1934,7 +2278,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
     if (lane == 0) S.qmax[warp] = qm;
-    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; }
+    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; S.alpha[t] = 0.0f; }
     __syncthreads();
     qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
     int qe = 0;
