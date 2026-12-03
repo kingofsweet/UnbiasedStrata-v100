@@ -122,6 +122,12 @@ public:
     /// The first round: one cell (`cell`) from `R_row` (device) and `token` -> T-1 drafts.
     bool draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                      float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
+    /// Non-blocking fixed-step draft launch + poll (pipelined batch MTP): queues round + step graphs on cs_ and
+    /// returns immediately without blocking the host thread (so other GPU stages' doorbells stay served).
+    bool draft_launch_async(int T, const int32_t* tokens, int64_t p, int a, std::string& err);
+    /// 1 = drafts ready in `drafts[0..*n_drafts)`, 0 = still running, -1 = error.
+    int draft_poll_async(int32_t* drafts, int* n_drafts, std::string& err);
+    bool draft_async_live() const { return async_draft_live_; }
 
     /// COUPLED DRAFT SAMPLING (core/coupled_draft.hpp; STRATA_SPEC_COUPLED=1, set up by bind()): the request's
     /// sampling.  A sampled request (temperature > 0, not greedy) then drafts by SAMPLING with the target's chain and
@@ -326,6 +332,9 @@ private:
     float* head_logits_ = nullptr;
     float* dummy_inj_ = nullptr;
     int64_t cap_ = 0, attn_scratch_floats_ = 0;
+    bool async_draft_live_ = false;
+    int async_draft_steps_ = 0;
+    int32_t async_draft_ple_prev_[2] = {-1, -1};
 };
 
 }  // namespace strata::core

@@ -1917,6 +1917,98 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     return true;
 }
 
+bool MtpDrafter::draft_launch_async(int T, const int32_t* tokens, int64_t p, int a, std::string& err) {
+    const OnDevice on_device(device_);
+    if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft_launch_async arguments out of range"; return false; }
+    if (chain_live_ || async_draft_live_) { err = "mtp: a draft is already in flight"; return false; }
+    if (!mtp_catchup_all()) T = a + 1;
+    const bool cp = coupled_active_;
+    if (!capture_round(T, cp, err)) return false;
+    const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), st_.max_cells - (p + a));
+    for (int j = 1; j < max_steps; ++j)
+        if (!capture_step(j, cp, err)) return false;
+    const int64_t NH = g_->n_head;
+    auto put = [&](int row, int64_t cell) {
+        h_step_[row * 4 + 0] = (int32_t) cell;
+        h_step_[row * 4 + 1] = (int32_t) (cell + 1);
+        h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
+        h_step_[row * 4 + 3] = (int32_t) (cell + 1);
+        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
+    };
+    for (int t = 0; t < T; ++t) {
+        h_tok_[t] = tokens[t];
+        put(t, p + t);
+    }
+    put(2 * max_t_ - 1, coupled_draft_cell(p, a, 0));
+    for (int j = 1; j < max_steps; ++j)
+        put(max_t_ + j - 1, coupled_draft_cell(p, a, j));
+    for (int j = 0; j < max_steps; ++j) ((volatile int32_t*) h_out_)[j] = -1;
+    h_row_[0] = a;
+    h_row_[1] = 0;
+    if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!stage_source_R(T, err)) return false;
+    SessionState* const pss = ple_ss_ ? ple_ss_ : ss_;
+    const bool do_ple = pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr;
+    async_draft_ple_prev_[0] = do_ple ? pss->ple_prev[0] : -1;
+    async_draft_ple_prev_[1] = do_ple ? pss->ple_prev[1] : -1;
+    if (max_steps > 0) {
+        if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
+            err = std::string("mtp draft async: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        for (int j = 1; j < max_steps; ++j) {
+            if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
+                err = std::string("mtp draft async step: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        (void) cudaStreamQuery(cs_);
+        if (do_ple && tokens[a] >= 0) {
+            uint32_t rows16[strata::kernels::PLE_N_HEADS];
+            strata::kernels::ngram_rows(&tokens[a], async_draft_ple_prev_, 1, pss->ple.consts, rows16);
+            async_draft_ple_prev_[0] = async_draft_ple_prev_[1];
+            async_draft_ple_prev_[1] = tokens[a];
+            pss->ple.table->prefetch_rows(rows16);
+        }
+    }
+    async_draft_steps_ = std::max(0, max_steps);
+    async_draft_live_ = true;
+    return true;
+}
+
+int MtpDrafter::draft_poll_async(int32_t* drafts, int* n_drafts, std::string& err) {
+    if (!async_draft_live_) return 1;
+    const OnDevice on_device(device_);
+    if (async_draft_steps_ > 0) {
+        const cudaError_t q = cudaStreamQuery(cs_);
+        if (q == cudaErrorNotReady) return 0;
+        if (q != cudaSuccess) {
+            async_draft_live_ = false;
+            err = std::string("mtp draft async: ") + cudaGetErrorString(q);
+            return -1;
+        }
+    }
+    const int n = async_draft_steps_;
+    SessionState* const pss = ple_ss_ ? ple_ss_ : ss_;
+    const bool do_ple = pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr;
+    for (int j = 0; j < n; ++j) {
+        drafts[j] = ((volatile int32_t*) h_out_)[j];
+        if (do_ple && drafts[j] >= 0) {
+            uint32_t rows16[strata::kernels::PLE_N_HEADS];
+            strata::kernels::ngram_rows(&drafts[j], async_draft_ple_prev_, 1, pss->ple.consts, rows16);
+            async_draft_ple_prev_[0] = async_draft_ple_prev_[1];
+            async_draft_ple_prev_[1] = drafts[j];
+            pss->ple.table->prefetch_rows(rows16);
+        }
+    }
+    for (int j = n; j < max_t_ - 1; ++j) drafts[j] = 0;
+    if (n_drafts) *n_drafts = n;
+    async_draft_live_ = false;
+    ++rounds;
+    return 1;
+}
+
 bool MtpDrafter::stage_source_R(int T, std::string& err) {
     if (src_R_ == nullptr || src_R_ == window_R_) return true;
     const Clock::time_point t_src = Clock::now();

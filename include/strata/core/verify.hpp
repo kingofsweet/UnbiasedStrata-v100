@@ -236,6 +236,11 @@ public:
     /// Commit an accepted prefix in each contiguous slot group of the last window. `keep` has
     /// one entry per slot (indexed by slot ID), each in 1..that slot's group length.
     bool commit_slot_prefixes(const int* keep, std::string& err);
+    /// Pipelined multi-draft batch MTP (STRATA_PIPED_MTP): commit an accepted prefix per slot on THIS stage only
+    /// (does not recurse into next_). When `async` is true, queues the commit graph on cs_ and records b_commit_ev_.
+    bool commit_slot_prefixes_stage(const int* keep, bool async, std::string& err);
+    /// Wait for cs_ on this stage (drains any queued async batch commits).
+    bool sync_stage(std::string& err);
     /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU). 0 = unbounded.
     void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; }
 
@@ -245,6 +250,11 @@ public:
     // a window in flight from one thread (batch_poll does not block).  Stage k can then run group g while stage k+1
     // runs group g-1.  Rows of group `base` use hand-off rows [base, base + S), so groups never share a hand-off row.
     bool batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err);
+    /// Arbitrary row layout variant for pipelined multi-draft batch MTP: `rows[0..S)` maps each row to its slot id
+    /// (contiguous groups per slot), written at `hbase` in this verifier's hand-off buffer. When `auto_commit` is
+    /// false, the commit graph is NOT queued (caller invokes commit_slot_prefixes_stage after the last stage).
+    bool batch_launch_rows(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
+                           bool auto_commit, std::string& err);
     /// 1 = this stage's window and commit are done (the last stage's picks are in batch_out), 0 = still running,
     /// -1 = an error (err).  Serves every layer that has rung so far.
     int batch_poll(PoolMultiFn pool, void* user, std::string& err);
@@ -303,8 +313,8 @@ public:
     double ms_gate = 0;   ///< host time spent holding a layer's plan for the adaptive copies (decode timing prints it)
     cudaStream_t stream() const { return cs_; }
     int device() const { return device_; }
-    /// Capture every window size and the commit graph now (a capture syncs the stream: never with a window in flight).
-    bool capture_all(std::string& err);
+    /// Capture every window size (or up to `max_solo_t` when > 0) and the commit graph now (a capture syncs the stream).
+    bool capture_all(std::string& err, int max_solo_t = 0);
     bool pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err);
     /// Stage a window ahead of its launch (positions, and the PLE rows from `ple_prev` = the two tokens before the
     /// window as they WILL be, their pages prefetched).  A later `pl_launch` of the same window (T, pos0, tokens, and
@@ -426,6 +436,8 @@ private:
     bool sample_rows(int S, std::string& err);   ///< the sampled slots' rows of the last batch window
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;
+    cudaEvent_t b_commit_ev_ = nullptr;
+    bool b_commit_pending_ = false;
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
     void* arena_b_ = nullptr;
     int64_t last_pos_b_[8] = {};
@@ -455,7 +467,8 @@ private:
     int32_t pl_prev_[2] = {-1, -1};
     std::vector<uint32_t> pl_ple_rows_;   ///< the window's PLE rows (T x PLE_N_HEADS), gathered when layer 0 is served
     bool capture_commit_batch(const int* rows, int S, int hbase, std::string& err);
-    bool stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, std::string& err);
+    bool stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, std::string& err,
+                     bool write_default_commit = true);
     strata::kernels::SamplerParams sampling_ = [] {
         strata::kernels::SamplerParams s;
         s.greedy = true;

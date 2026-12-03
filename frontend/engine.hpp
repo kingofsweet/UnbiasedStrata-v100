@@ -53,9 +53,12 @@ inline bool child_running(std::atomic<pid_t> & pid_slot, std::string & why) {
 
 // One line from the engine, already classified.
 struct EngineLine {
-    enum Kind { NONE, TOKEN, PP, RESUME, REUSED, DONE, ERR, INFO, OTHER, EOF_ } kind = NONE;
+    enum Kind { NONE, TOKEN, PP, RESUME, REUSED, DONE, ERR, INFO, BT, BADM, BDONE, OTHER, EOF_ } kind = NONE;
     std::string raw;
     int32_t token = -1;
+    // Batch protocol: BT <slot> <tok>, BADM <slot> <cont>, BDONE <slot> <produced> <finish> <ms>
+    int slot = -1;
+    int cont = 0;
     // PP <done> <total> [<ms> <tok/s>]
     long long pp_done = 0, pp_total = 0;
     // RESUME <n> / REUSED <n>
@@ -178,6 +181,11 @@ public:
         return send("STOP\n");
     }
 
+    // Asks the engine to end batch slot `slot` at its next window (BDONE <slot> ... cancel).
+    bool bstop(int slot) {
+        return send("BSTOP " + std::to_string(slot) + "\n");
+    }
+
     // One classified line, waiting at most `timeout_ms` (0: only what is buffered). Returns false on timeout.
     // kind == EOF_ when the engine closed its stdout (it exited).
     bool next_line(EngineLine & out, int timeout_ms) {
@@ -253,6 +261,14 @@ public:
     bool can_stop() const { return can_stop_; }
     long long max_context() const { return max_context_; }
     const std::map<std::string, std::string> & info() const { return info_; }
+    int batch_slots() const {
+        auto it = info_.find("batch_slots");
+        return it == info_.end() ? 0 : std::max(0, std::atoi(it->second.c_str()));
+    }
+    int batch_groups() const {
+        auto it = info_.find("batch_groups");
+        return it == info_.end() ? 1 : std::max(1, std::atoi(it->second.c_str()));
+    }
     pid_t pid() const { return pid_; }
 
     static int64_t now_ms() {
@@ -348,6 +364,39 @@ private:
         if (line.size() > 2 && line[0] == 'T' && line[1] == ' ') {
             out.kind  = EngineLine::TOKEN;
             out.token = (int32_t) std::atoi(line.c_str() + 2);
+        } else if (line.rfind("BT ", 0) == 0) {
+            int s = -1;
+            int tok = -1;
+            if (std::sscanf(line.c_str(), "BT %d %d", &s, &tok) == 2) {
+                out.kind  = EngineLine::BT;
+                out.slot  = s;
+                out.token = (int32_t) tok;
+            } else {
+                out.kind = EngineLine::OTHER;
+            }
+        } else if (line.rfind("BADM ", 0) == 0) {
+            int s = -1, c = 0;
+            if (std::sscanf(line.c_str(), "BADM %d %d", &s, &c) == 2) {
+                out.kind = EngineLine::BADM;
+                out.slot = s;
+                out.cont = c;
+            } else {
+                out.kind = EngineLine::OTHER;
+            }
+        } else if (line.rfind("BDONE ", 0) == 0) {
+            int s = -1;
+            long long prod = 0;
+            char finish[32] = {0};
+            double ms = 0.0;
+            if (std::sscanf(line.c_str(), "BDONE %d %lld %31s %lf", &s, &prod, finish, &ms) >= 3) {
+                out.kind      = EngineLine::BDONE;
+                out.slot      = s;
+                out.produced  = prod;
+                out.finish    = finish;
+                out.decode_ms = ms;
+            } else {
+                out.kind = EngineLine::OTHER;
+            }
         } else if (line.rfind("DONE ", 0) == 0) {
             char finish[32] = {0};
             // DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered> <reused> ...

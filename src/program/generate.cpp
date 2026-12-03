@@ -174,13 +174,26 @@ std::string vram_free_note() {
     return buf;
 }
 
-// STRATA_PIPE_BYIELD_NODRAIN=1 (read once; off by default): with the pipelined groups, a BYIELD that reaches the main
+bool device_is_sm70_gen() {
+    static const bool on = [] {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess)
+            return prop.major == 7 && prop.minor == 0;
+#endif
+        return false;
+    }();
+    return on;
+}
+
+// STRATA_PIPE_BYIELD_NODRAIN=1 (Volta default on; =0 disables): with the pipelined groups, a BYIELD that reaches the main
 // loop is dropped without draining the groups first.  A pipelined read never gives way (batch_read_piece), so the
 // BYIELD is for a read that has ended, and the drain (and the refill after it) did nothing for it
 bool pipe_byield_nodrain_env() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PIPE_BYIELD_NODRAIN");
-        return v && v[0] != '0';
+        return v ? v[0] != '0' : device_is_sm70_gen();
     }();
     return on;
 }
@@ -226,18 +239,18 @@ bool ckpt_threads_env() {
 bool slot_ckpt_move_env() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_SLOT_CKPT_MOVE");
-        return v && v[0] != '0';
+        return v ? v[0] != '0' : device_is_sm70_gen();
     }();
     return on;
 }
-// STRATA_SLOT_COPY_BATCHSYNC=1 (read once; off by default): the direct slot copy (STRATA_SLOT_COPY_DIRECT) only queues
+// STRATA_SLOT_COPY_BATCHSYNC=1 (Volta default on; =0 disables): the direct slot copy (STRATA_SLOT_COPY_DIRECT) only queues
 // its copies on each device's private copy stream and synchronizes every device once at the end, instead of waiting
 // for each of its ~116 copies.  A streamed K/V state's residency refresh waits for its copies through an event.  The
 // same copies in the same order on one stream, so the slot holds the same bytes
 bool slot_copy_batchsync_env() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_SLOT_COPY_BATCHSYNC");
-        return v && v[0] != '0';
+        return v ? v[0] != '0' : device_is_sm70_gen();
     }();
     return on;
 }
@@ -6241,6 +6254,25 @@ int main(int argc, char** argv) {
         return o.mtp_draft_vocab.empty() ? std::filesystem::exists(std::filesystem::path(o.mtp) / "draft_vocab.bin", ec)
                                          : std::filesystem::exists(o.mtp_draft_vocab, ec);
     }();
+    const bool piped_mtp_env = [&] {
+        const char* v = std::getenv("STRATA_PIPED_MTP");
+        if (v != nullptr && v[0] != '\0') return v[0] != '0';
+        // Volta (sm_70) default on when serving 2-stage --batch >= 2 with MTP (override with STRATA_PIPED_MTP=0)
+        return device_is_sm70_gen() && o.serve && o.batch >= 2 && multi_gpu && !split_same &&
+               split_devs.size() == 1 && !o.mtp.empty() && o.spec >= 2 && o.batch_groups != 1;
+    }();
+    const float piped_mtp_min_p = [] {
+        const char* v = std::getenv("STRATA_PIPED_MTP_MINP");
+        return v != nullptr && v[0] != '\0' ? std::max(0.0f, (float) std::atof(v)) : 0.0f;
+    }();
+    const int piped_mtp_drafts_env = [] {
+        const char* v = std::getenv("STRATA_PIPED_MTP_DRAFTS");
+        return v != nullptr && v[0] != '\0' ? std::max(1, std::atoi(v)) : 3;
+    }();
+    const int piped_mtp_drafts2_env = [] {
+        const char* v = std::getenv("STRATA_PIPED_MTP_DRAFTS2");
+        return v != nullptr && v[0] != '\0' ? std::max(1, std::atoi(v)) : 2;
+    }();
     const bool pw_auto = o.pipeline_windows < 0;
     if (pw_auto) {
         static const char* ae = std::getenv("STRATA_PIPELINE_AUTO");
@@ -6255,11 +6287,16 @@ int main(int argc, char** argv) {
         on = false;
 #endif
         const bool helpers_a = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
-        on = on && !o.mtp.empty() && o.spec >= 2 && o.batch == 0 && o.peer_device < 0 && !helpers_a && !o.adapt_async;
+        const bool piped_mtp_pw = piped_mtp_env && o.serve && multi_gpu && !split_same && !split_devs.empty() &&
+                                  !o.mtp.empty() && o.spec >= 2 && o.batch >= 2 && o.peer_device < 0 &&
+                                  !helpers_a && !o.adapt_async;
+        on = (on && !o.mtp.empty() && o.spec >= 2 && o.batch == 0 && o.peer_device < 0 && !helpers_a && !o.adapt_async) ||
+             piped_mtp_pw;
         o.pipeline_windows = on ? 2 : 0;
         if (on)
-            std::fprintf(stderr, "strata generate: --pipeline-windows 2 is on by default for a layer split of %zu stages "
-                                 "(--pipeline-windows 0 or STRATA_PIPELINE_AUTO=0 turns it off)\n", split_devs.size() + 1);
+            std::fprintf(stderr, "strata generate: --pipeline-windows 2 is on %s for a layer split of %zu stages "
+                                 "(--pipeline-windows 0 or STRATA_PIPELINE_AUTO=0 turns it off)\n",
+                         piped_mtp_pw ? "for STRATA_PIPED_MTP" : "by default", split_devs.size() + 1);
     }
     if (o.pipeline_windows > 0) {
         const bool helpers = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
@@ -6270,7 +6307,7 @@ int main(int argc, char** argv) {
                         : split_devs.size() > 1 && o.pipeline_windows == 1 ? "--pipeline-windows 1 needs exactly two stages"
                         : split_devs.size() > 1 && o.adapt_async ? "not with --adapt-async on three or more stages"
                         : o.mtp.empty() || o.spec < 2 ? "it needs the MTP drafter (--mtp, --spec)"
-                        : o.batch != 0 ? "not with --batch slots"
+                        : (o.batch != 0 && !piped_mtp_env) ? "not with --batch slots"
                         : o.peer_device >= 1 ? "not with --peer-device"
                         : helpers ? "not with the helper caches (--expert-cache-device1..3, --remote-expert-opt)"
                         : nullptr;
@@ -6502,7 +6539,7 @@ int main(int argc, char** argv) {
     // 64 MiB left two RTX 5070 Ti under Linux short of it) and, with the decode pipelined, two copies of the first
     // stage's GDN state (sized from its session where the first card's cache is sized; this is the split search's
     // estimate).  Allocated after the caches, so kept out of them.
-    const int64_t kPipeWindowMib = o.pipeline_windows > 0 ? 160 : 0;
+    const int64_t kPipeWindowMib = o.pipeline_windows > 0 ? (piped_mtp_env && o.batch > 0 ? 240 : 160) : 0;
     const int64_t kPipeSnapMib = o.pipeline_windows >= 2 ? 96 : 0;   // ~3 MiB per GDN layer, twice, ~15 layers
     auto gdn_snapshot_bytes = [&](const strata::core::SessionState& s0) -> size_t {
         return (size_t) s0.gdn_alloc * ((size_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
@@ -7285,15 +7322,15 @@ int main(int argc, char** argv) {
         return strata::program::batch_groups::resolve(bin);
     };
     const char* batch_mtp_env = std::getenv("STRATA_BATCH_MTP");
-    bool batch_mtp = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0');
+    bool batch_mtp = o.batch_mtp || piped_mtp_env || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0');
     if (batch_mtp) {
-        // (--pipeline-windows is already off with --batch slots)
+        // (--pipeline-windows is already off with --batch slots, unless STRATA_PIPED_MTP=1)
         const char* why = o.batch < 2 ? "it needs --batch 2 or more" : o.mtp.empty() ? "it needs --mtp"
                         : o.spec < 2 ? "it needs --spec T (T >= 2)" : split_same
                         ? "it needs each stage of a layer split on its own GPU"
                         : !o.serve ? "it needs --serve" : nullptr;
         // the groups it would run with (the default gives way to it: one group; a number or auto given pipelines)
-        if (why == nullptr && !stages.empty() && batch_groups_for(true).groups > 1)
+        if (why == nullptr && !piped_mtp_env && !stages.empty() && batch_groups_for(true).groups > 1)
             why = batch_groups_for(true).mtp_dropped
                 ? "a layer split with --batch pipelines the slots in groups by default and the pipelined groups run no slot "
                   "drafts (4 streams on 2 GPUs: 25-30% faster than the serial MTP windows); --batch-groups 1 or "
@@ -7348,7 +7385,7 @@ int main(int argc, char** argv) {
     // way to --batch-mtp and --adapt-async 1, which need the serial windows: one group, said once.
     int groups_said = 0;
     auto resolve_groups_auto = [&] {
-        const auto r = batch_groups_for(batch_mtp);
+        const auto r = batch_groups_for(batch_mtp && !piped_mtp_env);
         if (!r.from_auto) return;
         o.batch_groups = r.groups;
         if (groups_said == r.groups) return;   // (the second call, once the slots that fit are known, says nothing new)
@@ -7376,12 +7413,16 @@ int main(int argc, char** argv) {
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
             const strata::core::OnDevice on_k(dev);
-            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi);
+            const strata::core::SessionState& main_ss = k == 0 ? ss : stages[k - 1]->ss;
+            const strata::core::QsaState* share_rope =
+                g.n_qsa_layers() > 0 && main_ss.qsa_states != nullptr ? &main_ss.qsa_states[main_ss.qsa_primary()] : nullptr;
+            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, share_rope == nullptr);
             if (k == 0) bytes0 = bytes;
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
+                if (cudaMalloc(&buf, bytes) != cudaSuccess ||
+                    strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, share_rope) == 0) {
                     cudaGetLastError();
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
@@ -7463,7 +7504,8 @@ int main(int argc, char** argv) {
                                  vram_free_note().c_str());
                     return 1;
                 }
-                d->set_max_drafts(1);   // the first candidate verifies one proposal per slot
+                const int slot_max_d = piped_mtp_env ? std::max(1, std::min(o.spec - 1, piped_mtp_drafts_env)) : 1;
+                d->set_max_drafts(slot_max_d);   // piped MTP: up to slot_max_d drafts/slot; serial: 1
                 d->set_ple_session(bslot_ss[0][(size_t) b].get());
                 slot_mtp.push_back(std::move(d));
             }
@@ -10350,7 +10392,8 @@ int main(int argc, char** argv) {
             }
         }
 #endif
-        const bool share_pool = o.batch <= 0 && !o.no_pool;
+        // The CPU pool is idle during non-concurrent prompt reads (and toggled off around concurrent batch reads).
+        const bool share_pool = !o.no_pool;
         bool share_has_work = strata::prefill::share_rules::default_share_has_work(
             (int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert));   // #1595
         if (!share_has_work)
@@ -11018,6 +11061,7 @@ int main(int argc, char** argv) {
                 }
                 std::memset(hh, 0, hb);
             }
+            const int ver_b_max_t = (batch_mtp && o.batch > 0) ? (int) strata::kernels::kVerifyMaxT : o.spec;
             ver_b.set_stage(0, split_at[0], nullptr, hand_b[0]);
             for (int st = 1; st < n_stages; ++st) {
                 GpuStage& gs = *stages[(size_t) st - 1];
@@ -11032,7 +11076,8 @@ int main(int argc, char** argv) {
                 vs.blob = thits.blob;
                 vs.slot_off = gs.cache.slot_offsets();
                 vs.n_slots = gs.cache.slots();
-                if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, o.spec, err)) {
+                if (batch_mtp && o.batch > 0) gs.ver_b.set_batch_graph_limit(64);
+                if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, ver_b_max_t, err)) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA%d (stage %d): %s "
                                          "(raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n",
                                  gs.dev, st + 1, err.c_str());
@@ -11052,7 +11097,8 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
-            if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
+            if (batch_mtp && o.batch > 0) ver_b.set_batch_graph_limit(64);
+            if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, ver_b_max_t, err)) {
                 std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
                                      "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
                 return 1;
@@ -11103,16 +11149,19 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        // each stage's verifier gets its stage's slot sessions
+        // each stage's verifier gets its stage's slot sessions (both parities when --pipeline-windows is active)
         if (o.batch > 0) {
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 std::vector<strata::core::SessionState*> ptrs;
                 for (auto& u : bslot_ss[k]) ptrs.push_back(u.get());
-                strata::core::Verifier& vk = k == 0 ? ver : stages[k - 1]->ver;
                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                if (!vk.init_slots(ptrs, err)) {
-                    std::fprintf(stderr, "strata serve: --batch, stage %zu: %s\n", k + 1, err.c_str());
-                    return 1;
+                const int n_par = pipe ? 2 : 1;
+                for (int par = 0; par < n_par; ++par) {
+                    strata::core::Verifier& vk = pipe ? stage_ver_p((int) k, par) : (k == 0 ? ver : stages[k - 1]->ver);
+                    if (!vk.init_slots(ptrs, err)) {
+                        std::fprintf(stderr, "strata serve: --batch, stage %zu: %s\n", k + 1, err.c_str());
+                        return 1;
+                    }
                 }
             }
         }
@@ -11223,7 +11272,7 @@ int main(int argc, char** argv) {
                 for (int par = 0; par < 2; ++par) {
                     strata::core::Verifier& v = stage_ver_p(st, par);
                     const strata::core::OnDevice on(v.device());
-                    if (!v.capture_all(e)) return false;
+                    if (!v.capture_all(e, o.spec)) return false;
                 }
             if (!mtp.prepare_prefill(e)) return false;
             if (o.pipeline_windows >= 2 && pl_snap_ok && !mtp.prepare_chain(e)) return false;
@@ -13326,6 +13375,7 @@ int main(int argc, char** argv) {
             bool active = false, stop = false;
             int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
             std::array<int32_t, strata::kernels::kVerifyMaxT> draft{}; ///< the slot's next MTP proposal
+            int n_drafts = 0;              ///< how many valid drafts in `draft` (piped MTP)
             bool draft_ready = false;
             int64_t p = 0;                 ///< its position
             int64_t produced = 0, max_new = 0;
@@ -13354,7 +13404,7 @@ int main(int argc, char** argv) {
         double bt_run = 0, bt_commit = 0, bt_emit = 0;
         double bt_wait0 = 0, bt_pool0 = 0;
         int64_t bt_miss0 = 0, bt_hits0 = 0, bt_pcie0 = 0;
-        int64_t bt_windows = 0, bt_rows = 0, bt_tokens = 0, bt_accepted = 0;   // bt_accepted: --batch-mtp proposals taken
+        int64_t bt_windows = 0, bt_rows = 0, bt_tokens = 0, bt_accepted = 0, bt_offered = 0;   // bt_accepted: --batch-mtp proposals taken
         int64_t pipe_rows = 0;   // the pipelined groups' rows, never reset (bt_rows restarts when the slots go idle)
         // per stage (0 = CUDA0's verifier): the GPU-reach wait and pool time when the timed windows began; and the routed
         // (token, expert) entries the CPU and the PCIe share had served by then (bt_hits0 holds the VRAM entries)
@@ -13384,7 +13434,7 @@ int main(int argc, char** argv) {
         // synchronized once before and once after.  Opt-in: STRATA_SLOT_COPY_DIRECT=1 (default: the host path).
         static const bool slot_copy_direct = [] {
             const char* v = std::getenv("STRATA_SLOT_COPY_DIRECT");
-            return v != nullptr && v[0] != '\0' && v[0] != '0';
+            return v != nullptr && v[0] != '\0' ? v[0] != '0' : device_is_sm70_gen();
         }();
         auto direct_slot_copy = [&](bool into_slot, int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
             const int64_t upto = (int64_t) ids.size();
@@ -13447,13 +13497,20 @@ int main(int argc, char** argv) {
                 // are on the drafter's device (the last stage's GPU with a layer split): the copy's ring refill is a
                 // kernel launch there.
                 const strata::core::OnDevice on_mtp(mtp.device());
-                strata::core::ConversationKv image;
-                if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e) ||
-                    !strata::core::conversation_kv_save(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
-                    !strata::core::conversation_kv_restore(image, slot_mtp[(size_t) b]->kv_state(),
-                                                           draft_geometry, upto, false, e) ||
-                    cudaDeviceSynchronize() != cudaSuccess)
-                    return false;
+                if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e)) return false;
+                if (slot_copy_direct) {
+                    if (!strata::core::conversation_kv_copy(mtp.kv_state(), slot_mtp[(size_t) b]->kv_state(),
+                                                            draft_geometry, upto, false, e, false) ||
+                        cudaDeviceSynchronize() != cudaSuccess)
+                        return false;
+                } else {
+                    strata::core::ConversationKv image;
+                    if (!strata::core::conversation_kv_save(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
+                        !strata::core::conversation_kv_restore(image, slot_mtp[(size_t) b]->kv_state(),
+                                                               draft_geometry, upto, false, e) ||
+                        cudaDeviceSynchronize() != cudaSuccess)
+                        return false;
+                }
                 slot_mtp[(size_t) b]->set_prompt_len(upto);
             }
             return true;
@@ -13495,13 +13552,20 @@ int main(int argc, char** argv) {
             if (batch_mtp) {
                 // A returning solo request resumes from its slot's draft KV (on the drafter's device, as above).
                 const strata::core::OnDevice on_mtp(mtp.device());
-                strata::core::ConversationKv image;
-                if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e) ||
-                    !strata::core::conversation_kv_save(image, slot_mtp[(size_t) b]->kv_state(),
-                                                        draft_geometry, upto, false, e) ||
-                    !strata::core::conversation_kv_restore(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
-                    cudaDeviceSynchronize() != cudaSuccess)
-                    return false;
+                if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e)) return false;
+                if (slot_copy_direct) {
+                    if (!strata::core::conversation_kv_copy(slot_mtp[(size_t) b]->kv_state(), mtp.kv_state(),
+                                                            draft_geometry, upto, false, e, false) ||
+                        cudaDeviceSynchronize() != cudaSuccess)
+                        return false;
+                } else {
+                    strata::core::ConversationKv image;
+                    if (!strata::core::conversation_kv_save(image, slot_mtp[(size_t) b]->kv_state(),
+                                                            draft_geometry, upto, false, e) ||
+                        !strata::core::conversation_kv_restore(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
+                        cudaDeviceSynchronize() != cudaSuccess)
+                        return false;
+                }
                 mtp.set_prompt_len(upto);
             }
             return true;
@@ -13731,7 +13795,14 @@ int main(int argc, char** argv) {
         // ---- --batch-groups: the slot groups pipelined through the stages (--batch-groups G > 1 with a layer split)
         const int n_pipe = (int) stages.size() + 1;
         const bool piped = o.batch > 0 && o.batch_groups > 1 && n_pipe > 1;
-        if (piped && batch_mtp)   // #1413: said, not silent
+        const bool piped_mtp = piped && batch_mtp && pipe && o.batch_groups == 2;
+        const int piped_mtp_max_d = std::max(1, std::min(o.spec - 1, piped_mtp_drafts_env));
+        const int piped_mtp_max_d2 = std::max(1, std::min(piped_mtp_max_d, piped_mtp_drafts2_env));
+        if (piped_mtp)
+            std::fprintf(stderr, "strata batch (pipelined MTP): %d groups of %d slots, %d/%d drafts/slot (1/2 active, min_p=%.2f, async_draft=%d)\n",
+                         o.batch_groups, o.batch / o.batch_groups, piped_mtp_max_d, piped_mtp_max_d2, (double) piped_mtp_min_p,
+                         piped_mtp_min_p <= 0.0f ? 1 : 0);
+        else if (piped && batch_mtp)   // #1413: said, not silent
             std::fprintf(stderr,
                          "strata generate: WARNING: --batch-groups %d runs the pipelined path, which builds one row per slot: "
                          "--batch-mtp's per-slot MTP drafts do not run there (their drafters still hold VRAM, about 0.9 GB per "
@@ -13746,15 +13817,27 @@ int main(int argc, char** argv) {
         }
         struct PGroup {
             bool inflight = false;
+            bool drafting = false;          ///< piped_mtp: slot_mtp async draft running on CUDA1
             int stage = 0;                  ///< the stage it runs on or waits for
             int32_t tok[strata::kernels::kVerifyMaxT] = {};
             int64_t pos[strata::kernels::kVerifyMaxT] = {};
+            int rows[strata::kernels::kVerifyMaxT] = {};
+            int active[strata::kernels::kVerifyMaxT] = {};
+            int first[strata::kernels::kVerifyMaxT] = {};
+            int cnt[strata::kernels::kVerifyMaxT] = {};
+            int A = 0;
             int64_t since = 0;              ///< tick it started waiting (fairness)
-            int S = 0;                      ///< slots in its window: up to its last active one (idle ones cost rows)
+            int S = 0;                      ///< row count of this window (piped_mtp: total rows; non-mtp: up to last active)
         };
         std::vector<PGroup> pg((size_t) (piped ? o.batch_groups : 0));
         std::vector<int> stage_group((size_t) n_pipe, -1);
         int64_t pipe_tick = 0, rr = 0;
+        auto pipe_ver = [&](int k, int gi) -> strata::core::Verifier& {
+            return piped_mtp ? stage_ver_p(k, gi) : stage_verifier(k);
+        };
+        auto pipe_user = [&](int gi) -> void* {
+            return piped_mtp ? (void*) PSD[gi] : win_pool_user;
+        };
         auto pipe_inflight = [&] { for (const PGroup& x : pg) if (x.inflight) return true; return false; };
         auto group_active = [&](int gi) {
             for (int t = 0; t < GS; ++t) if (bs[(size_t) (gi * GS + t)].active) return true;
@@ -13780,11 +13863,31 @@ int main(int argc, char** argv) {
                 bt_wait0 = ver.ms_wait; bt_pool0 = ver.ms_pool;
                 bt_miss0 = drive.d.multi_misses; bt_hits0 = drive.d.cache_hits; bt_pcie0 = drive.d.pcie_experts;
             }
+            if (piped_mtp) {
+                for (size_t gi = 0; gi < pg.size(); ++gi) {
+                    PGroup& G = pg[gi];
+                    if (!G.drafting) continue;
+                    bool all_done = true;
+                    for (int a = 0; a < G.A; ++a) {
+                        const int b = G.active[a];
+                        BSlot& sl = bs[(size_t) b];
+                        if (!sl.active || !slot_mtp[(size_t) b]->draft_async_live()) continue;
+                        const int dr = slot_mtp[(size_t) b]->draft_poll_async(sl.draft.data(), &sl.n_drafts, err);
+                        if (dr < 0) { std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str()); return false; }
+                        if (dr == 0) { all_done = false; }
+                        else { sl.draft_ready = true; }
+                    }
+                    if (all_done) {
+                        G.drafting = false;
+                        G.inflight = false;
+                    }
+                }
+            }
             for (int k = 0; k < n_pipe; ++k) {
                 const int gi = stage_group[(size_t) k];
                 if (gi < 0) continue;
-                strata::core::Verifier& vk = stage_verifier(k);
-                const int r = vk.batch_poll(win_pool_fn, win_pool_user, err);
+                strata::core::Verifier& vk = pipe_ver(k, gi);
+                const int r = vk.batch_poll(win_pool_fn, pipe_user(gi), err);
                 if (r < 0) { std::printf("ERR %s\n", err.c_str()); return false; }
                 if (r == 0) continue;
                 stage_group[(size_t) k] = -1;
@@ -13792,41 +13895,137 @@ int main(int argc, char** argv) {
                 if (k + 1 < n_pipe) { G.stage = k + 1; G.since = pipe_tick; continue; }
                 // the last stage: the group's picks
                 const int32_t* outb = vk.batch_out();
-                for (int t = 0; t < G.S; ++t) {
-                    BSlot& sl = bs[(size_t) (gi * GS + t)];
-                    if (!sl.active) continue;
-                    if (vk.nonfinite_in(t)) {   // #879: the slot ends, nothing emitted
-                        std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it "
-                                             "ends (BDONE nonfinite) and the next request reads its prompt from token 0\n",
-                                     gi * GS + t, (long long) sl.p);
-                        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld nonfinite %.1f\n", gi * GS + t, (long long) sl.produced, ms);
-                        sl.active = false;
-                        sl.cached = false;
-                        sl.checks.clear();
-                        nan_flush = true;
-                        continue;
+                if (piped_mtp) {
+                    std::vector<int> keep(bs.size(), 0);
+                    bool nf_slot[strata::kernels::kVerifyMaxT] = {};
+                    for (int a = 0; a < G.A; ++a) {
+                        const int b = G.active[a], i = G.first[a], c = G.cnt[a];
+                        const BSlot& sl = bs[(size_t) b];
+                        bool nf = false;
+                        for (int rr0 = i; rr0 < i + c; ++rr0) nf = nf || vk.nonfinite_in(rr0);
+                        nf_slot[a] = nf;
+                        if (nf) { keep[(size_t) b] = 1; continue; }
+                        int k_acc = 1;
+                        for (int j = 0; j + 1 < c; ++j) {
+                            const int32_t y = outb[i + j];
+                            const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                            if (y == G.tok[i + j + 1] && !eos && !sl.stop &&
+                                sl.produced + k_acc + 1 <= sl.max_new && sl.p + k_acc + 2 <= o.max_context)
+                                ++k_acc;
+                            else
+                                break;
+                        }
+                        keep[(size_t) b] = k_acc;
                     }
-                    const int32_t y = outb[t];
-                    std::printf("BT %d %d\n", gi * GS + t, (int) y);
-                    ++sl.produced;
-                    ++bt_rows;
-                    ++pipe_rows;
-                    const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-                    const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
-                                    : sl.p + 2 > o.max_context ? "length" : nullptr;
-                    sl.ids.push_back(sl.x);
-                    if (fin != nullptr) {
-                        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f\n", gi * GS + t, (long long) sl.produced, fin, ms);
-                        sl.active = false;
-                        // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its
-                        // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
-                        // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
-                    } else {
-                        sl.x = y;
-                        sl.p += 1;
+                    for (int st = 0; st < n_pipe; ++st) {
+                        if (!stage_ver_p(st, gi).commit_slot_prefixes_stage(keep.data(), /*async=*/true, err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return false;
+                        }
+                    }
+                    for (int a = 0; a < G.A; ++a) {
+                        const int b = G.active[a], i = G.first[a], c = G.cnt[a];
+                        BSlot& sl = bs[(size_t) b];
+                        if (!sl.active) continue;
+                        if (nf_slot[a]) {
+                            std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it "
+                                                 "ends (BDONE nonfinite) and the next request reads its prompt from token 0\n",
+                                         b, (long long) G.pos[i]);
+                            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+                            std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
+                            sl.active = false;
+                            sl.cached = false;
+                            sl.checks.clear();
+                            nan_flush = true;
+                            continue;
+                        }
+                        bt_accepted += keep[(size_t) b] - 1;
+                        bt_offered += c - 1;
+                        for (int j = 0; j < keep[(size_t) b]; ++j) {
+                            const int32_t y = outb[i + j];
+                            sl.ids.push_back(G.tok[i + j]);
+                            std::printf("BT %d %d\n", b, (int) y);
+                            ++sl.produced;
+                            ++bt_rows;
+                            ++pipe_rows;
+                            const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                            const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
+                                            : sl.p + 2 > o.max_context ? "length" : nullptr;
+                            if (fin != nullptr) {
+                                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+                                std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
+                                sl.active = false;
+                                sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                                break;
+                            }
+                            sl.x = y;
+                            sl.p += 1;
+                        }
+                        if (sl.active) {
+                            const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
+                            const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+                            sl.n_drafts = 0;
+                            if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
+                                                vk.final_R_all() + (size_t) i * stride,
+                                                (size_t) c * stride * sizeof(float), cudaMemcpyDeviceToDevice,
+                                                slot_mtp[(size_t) b]->stream()) != cudaSuccess) {
+                                std::printf("ERR batch MTP slot %d: residual copy failed\n", b);
+                                return false;
+                            }
+                            if (piped_mtp_min_p <= 0.0f) {
+                                if (!slot_mtp[(size_t) b]->draft_launch_async(c, outb + i, G.pos[i], keep[(size_t) b] - 1, err)) {
+                                    std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+                                    return false;
+                                }
+                                sl.draft_ready = false;
+                                G.drafting = true;
+                            } else {
+                                if (!slot_mtp[(size_t) b]->draft(c, outb + i, G.pos[i], keep[(size_t) b] - 1,
+                                                                 sl.draft.data(), err, nullptr, piped_mtp_min_p, &sl.n_drafts)) {
+                                    std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+                                    return false;
+                                }
+                                sl.draft_ready = true;
+                            }
+                        }
+                    }
+                } else {
+                    for (int t = 0; t < G.S; ++t) {
+                        BSlot& sl = bs[(size_t) (gi * GS + t)];
+                        if (!sl.active) continue;
+                        if (vk.nonfinite_in(t)) {   // #879: the slot ends, nothing emitted
+                            std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it "
+                                                 "ends (BDONE nonfinite) and the next request reads its prompt from token 0\n",
+                                         gi * GS + t, (long long) sl.p);
+                            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+                            std::printf("BDONE %d %lld nonfinite %.1f\n", gi * GS + t, (long long) sl.produced, ms);
+                            sl.active = false;
+                            sl.cached = false;
+                            sl.checks.clear();
+                            nan_flush = true;
+                            continue;
+                        }
+                        const int32_t y = outb[t];
+                        std::printf("BT %d %d\n", gi * GS + t, (int) y);
+                        ++sl.produced;
+                        ++bt_rows;
+                        ++pipe_rows;
+                        const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                        const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
+                                        : sl.p + 2 > o.max_context ? "length" : nullptr;
+                        sl.ids.push_back(sl.x);
+                        if (fin != nullptr) {
+                            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+                            std::printf("BDONE %d %lld %s %.1f\n", gi * GS + t, (long long) sl.produced, fin, ms);
+                            sl.active = false;
+                            // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its
+                            // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
+                            // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
+                            sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        } else {
+                            sl.x = y;
+                            sl.p += 1;
+                        }
                     }
                 }
                 std::fflush(stdout);
@@ -13836,7 +14035,7 @@ int main(int argc, char** argv) {
                     rows_wait = nullptr;
                 }
                 ++bt_windows;
-                G.inflight = false;
+                if (!G.drafting) G.inflight = false;
             }
             // start waiting groups on free stages, the longest waiting first; a new step on stage 0 round-robin
             for (int k = n_pipe - 1; k >= 0; --k) {
@@ -13844,7 +14043,7 @@ int main(int argc, char** argv) {
                 int pick = -1;
                 if (k > 0) {
                     for (int gi = 0; gi < (int) pg.size(); ++gi)
-                        if (pg[(size_t) gi].inflight && pg[(size_t) gi].stage == k &&
+                        if (pg[(size_t) gi].inflight && !pg[(size_t) gi].drafting && pg[(size_t) gi].stage == k &&
                             (pick < 0 || pg[(size_t) gi].since < pg[(size_t) pick].since))
                             pick = gi;
                     if (pick < 0) continue;
@@ -13857,13 +14056,44 @@ int main(int argc, char** argv) {
                     if (pick < 0) continue;
                     rr = pick + 1;
                     PGroup& G = pg[(size_t) pick];
-                    G.S = 0;
-                    for (int t = 0; t < GS; ++t) if (bs[(size_t) (pick * GS + t)].active) G.S = t + 1;
-                    for (int t = 0; t < G.S; ++t) {
-                        BSlot& sl = bs[(size_t) (pick * GS + t)];
-                        G.tok[t] = sl.active ? sl.x : 0;
-                        G.pos[t] = sl.active ? sl.p : 0;
-                        if (!sl.active) sl.cached = false;   // its pad row writes its state
+                    if (piped_mtp) {
+                        G.A = 0;
+                        for (int t = 0; t < GS; ++t) {
+                            const int b = pick * GS + t;
+                            if (bs[(size_t) b].active) G.active[G.A++] = b;
+                        }
+                        const int grp_max_d = G.A >= 2 ? piped_mtp_max_d2 : piped_mtp_max_d;
+                        const int max_rps = std::min(grp_max_d + 1,
+                                                     std::min(o.spec, (int) strata::kernels::kVerifyMaxT / std::max(G.A, 1)));
+                        G.S = 0;
+                        for (int a = 0; a < G.A; ++a) {
+                            const int b = G.active[a];
+                            BSlot& sl = bs[(size_t) b];
+                            G.first[a] = G.S;
+                            int nd = sl.draft_ready ? std::min(sl.n_drafts, max_rps - 1) : 0;
+                            const int64_t ctx_rem = std::max<int64_t>(0, o.max_context - sl.p - 1);
+                            nd = (int) std::min<int64_t>(nd, ctx_rem);
+                            G.rows[G.S] = b;
+                            G.tok[G.S] = sl.x;
+                            G.pos[G.S] = sl.p;
+                            ++G.S;
+                            for (int d = 0; d < nd; ++d) {
+                                G.rows[G.S] = b;
+                                G.tok[G.S] = sl.draft[(size_t) d];
+                                G.pos[G.S] = sl.p + 1 + d;
+                                ++G.S;
+                            }
+                            G.cnt[a] = 1 + nd;
+                        }
+                    } else {
+                        G.S = 0;
+                        for (int t = 0; t < GS; ++t) if (bs[(size_t) (pick * GS + t)].active) G.S = t + 1;
+                        for (int t = 0; t < G.S; ++t) {
+                            BSlot& sl = bs[(size_t) (pick * GS + t)];
+                            G.tok[t] = sl.active ? sl.x : 0;
+                            G.pos[t] = sl.active ? sl.p : 0;
+                            if (!sl.active) sl.cached = false;   // its pad row writes its state
+                        }
                     }
                     G.inflight = true;
                     G.stage = 0;
@@ -13878,7 +14108,10 @@ int main(int argc, char** argv) {
                 }
                 PGroup& G = pg[(size_t) pick];
                 strata::core::progress().busy.store(true);
-                if (!stage_verifier(k).batch_launch(pick * GS, G.S, G.tok, G.pos, err)) {
+                const bool ok_launch = piped_mtp
+                    ? stage_ver_p(k, pick).batch_launch_rows(G.rows, G.S, 0, G.tok, G.pos, /*auto_commit=*/false, err)
+                    : stage_verifier(k).batch_launch(pick * GS, G.S, G.tok, G.pos, err);
+                if (!ok_launch) {
                     std::printf("ERR %s\n", err.c_str());
                     return false;
                 }
@@ -13893,15 +14126,20 @@ int main(int argc, char** argv) {
             }
             if (drive.d.failed) { std::printf("ERR %s\n", drive.d.fail ? drive.d.fail : "the expert pool failed"); return false; }
             if (!pipe_inflight() && !batch_on() && bt_windows > 0) {   // all idle: the timing line, as batch_step
-                const double w = (double) bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
-                std::fprintf(stderr, "strata batch (pipelined, %d groups of %d): %lld group-steps, %lld rows in %.0f ms = "
-                                     "%.1f rows/s (admissions included)\n", o.batch_groups, GS, (long long) bt_windows,
-                             (long long) bt_rows, wall, 1000.0 * bt_rows / std::max(wall, 1e-9));
+                const double wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
+                std::fprintf(stderr, "strata batch (pipelined%s, %d groups of %d): %lld group-steps, %lld rows in %.0f ms = "
+                                     "%.1f rows/s (admissions included)\n", piped_mtp ? " MTP" : "", o.batch_groups, GS,
+                             (long long) bt_windows, (long long) bt_rows, wall, 1000.0 * bt_rows / std::max(wall, 1e-9));
+                if (piped_mtp && bt_offered > 0)
+                    std::fprintf(stderr, "strata batch (pipelined MTP): drafts accepted %lld of %lld (%.1f%%), avg %.2f tok/slot-step\n",
+                                 (long long) bt_accepted, (long long) bt_offered,
+                                 100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_offered, 1),
+                                 (double) bt_rows / std::max<double>((double) (bt_rows - bt_accepted), 1.0));
                 for (int k = 0; k < n_pipe; ++k) {
                     const std::string pr = stage_verifier(k).profile_report();
                     if (!pr.empty()) std::fprintf(stderr, "strata batch GPU stages, stage %d (ms/window):%s\n", k + 1, pr.c_str());
                 }
-                bt_windows = bt_rows = 0;
+                bt_windows = bt_rows = bt_accepted = bt_offered = 0;
                 // (not while a prompt is read in a request: its windows ran beside it, and the watchdog stays on for
                 // the rest of the read, STRATA_PIPED_CONCURRENT; the request's end turns it off)
                 if (!in_prompt_read) strata::core::progress().busy.store(false);
@@ -13911,6 +14149,14 @@ int main(int argc, char** argv) {
         auto pipe_drain = [&]() -> bool {
             while (pipe_inflight())
                 if (!pump(false)) return false;
+            if (piped_mtp) {
+                for (int st = 0; st < n_pipe; ++st) {
+                    if (!stage_ver_p(st, 0).sync_stage(err)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        return false;
+                    }
+                }
+            }
             return true;
         };
         for (;;) {
@@ -15575,7 +15821,33 @@ int main(int argc, char** argv) {
                     }
                     return true;
                 }();
-                if (piped && pr_conc && req_imgs.empty()) {   // (with no slot decoding it only watches for a BYIELD)
+                static const int64_t conc_min_tokens = [] {
+                    const char* v = std::getenv("STRATA_PIPED_CONCURRENT_MIN_TOKENS");
+                    return v != nullptr && v[0] != '\0' ? std::max<int64_t>(0, std::atoll(v)) : (int64_t) 1024;
+                }();
+                if (piped && pr_conc && req_imgs.empty() && batch_on() && (b0 - a0) >= conc_min_tokens) {
+                    // Temporarily release CPU prefill share while Doorbells thread uses the CPU pool for batch decode.
+                    struct PauseCpuShare {
+                        strata::prefill::Prefill& sp0;
+                        std::vector<std::unique_ptr<GpuStage>>& sts;
+                        strata::kernels::cpu::ExpertPool* p0;
+                        strata::kernels::cpu::ExpertPool* p1;
+                        bool on;
+                        PauseCpuShare(strata::prefill::Prefill& a, std::vector<std::unique_ptr<GpuStage>>& b,
+                                      strata::kernels::cpu::ExpertPool* c0, strata::kernels::cpu::ExpertPool* c1, bool e)
+                            : sp0(a), sts(b), p0(c0), p1(c1), on(e) {
+                            if (!on) return;
+                            sp0.set_cpu_pool(nullptr);
+                            sp0.set_cpu_pool2(nullptr);
+                            for (auto& st : sts) { st->sp.set_cpu_pool(nullptr); st->sp.set_cpu_pool2(nullptr); }
+                        }
+                        ~PauseCpuShare() {
+                            if (!on) return;
+                            sp0.set_cpu_pool(p0);
+                            sp0.set_cpu_pool2(p1);
+                            for (auto& st : sts) { st->sp.set_cpu_pool(p0); st->sp.set_cpu_pool2(p1); }
+                        }
+                    } pause_cpu_share(sp, stages, &pool, pool_b.get(), share_pool);
                     // the drafter's prompt pass captures its graphs and grows its records at first use, and the
                     // prompt path's pinned upload slots grow at their first larger upload: done here, with nothing in
                     // flight (on the reader's thread a capture, an allocation or a free takes the driver's lock and
@@ -15649,10 +15921,15 @@ int main(int argc, char** argv) {
                             if (off) off();
                         }
                     } bells;
-                    for (int k = 0; k < n_pipe; ++k) stage_verifier(k).set_external_serve(true);
+                    const int n_bell_par = piped_mtp ? 2 : 1;
+                    for (int k = 0; k < n_pipe; ++k)
+                        for (int par = 0; par < n_bell_par; ++par)
+                            pipe_ver(k, par).set_external_serve(true);
                     conc_serving = true;
                     bells.off = [&] {
-                        for (int k = 0; k < n_pipe; ++k) stage_verifier(k).set_external_serve(false);
+                        for (int k = 0; k < n_pipe; ++k)
+                            for (int par = 0; par < n_bell_par; ++par)
+                                pipe_ver(k, par).set_external_serve(false);
                         conc_serving = false;
                     };
                     bells.wake = [&] {
@@ -15663,16 +15940,19 @@ int main(int argc, char** argv) {
                         conc_thread_cpus();
                         auto any_busy = [&] {
                             for (int k = 0; k < n_pipe; ++k)
-                                if (stage_verifier(k).batch_busy()) return true;
+                                for (int par = 0; par < n_bell_par; ++par)
+                                    if (pipe_ver(k, par).batch_busy()) return true;
                             return false;
                         };
                         while (bells.on.load(std::memory_order_acquire)) {
                             bool busy = false;
                             for (int k = 0; k < n_pipe; ++k) {
-                                auto& vk = stage_verifier(k);
-                                if (vk.batch_busy()) {
-                                    busy = true;
-                                    vk.batch_serve(win_pool_fn, win_pool_user);
+                                for (int par = 0; par < n_bell_par; ++par) {
+                                    auto& vk = pipe_ver(k, par);
+                                    if (vk.batch_busy()) {
+                                        busy = true;
+                                        vk.batch_serve(win_pool_fn, pipe_user(par));
+                                    }
                                 }
                             }
                             if (busy) continue;
@@ -16235,7 +16515,7 @@ int main(int argc, char** argv) {
             // and a window row computes what it would in any other window, so every emitted token is the serial loop's
             // (with STRATA_IQ_MT_MIN=1 bit for bit; sampled requests with the same Philox draw per position).
             bool pl_ran = false;
-            const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok;
+            const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok && admit_slot < 0;
             const char* pl_serial = !pl_want ? nullptr
                                   : hist_n > 0 ? "repetition penalties (penalty_last_n)"
                                   : mtp.coupled() ? "coupled draft sampling" : nullptr;
@@ -17687,6 +17967,7 @@ int main(int argc, char** argv) {
                 const auto tc1 = Clock::now();
                 if (cont) {
                     ver.set_slot_sampling(admit_slot, req_sp);   // the request's own sampling, row by row
+                    if (pipe && o.batch > 0) ver_b.set_slot_sampling(admit_slot, req_sp);
                     BSlot& sl = bs[(size_t) admit_slot];
                     if (ckpt_pool.on())
                         for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
@@ -17700,8 +17981,11 @@ int main(int argc, char** argv) {
                     sl.t0 = Clock::now();
                     sl.ids = live;
                     if (batch_mtp) {
+                        sl.n_drafts = 0;
                         if (!slot_mtp[(size_t) admit_slot]->draft_first(1, ver.final_R_all(), sl.x,
-                                                                        sl.p - 1, sl.draft.data(), err)) {
+                                                                        sl.p - 1, sl.draft.data(), err,
+                                                                        nullptr, piped_mtp ? piped_mtp_min_p : 0.0f,
+                                                                        &sl.n_drafts)) {
                             std::fprintf(stderr, "strata batch: MTP admission for slot %d failed: %s\n",
                                          admit_slot, err.c_str());
                             return 1;
